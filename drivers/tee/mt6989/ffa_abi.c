@@ -1,5 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 adaptation)
+ * MT6989 MiTEE FF-A transport ported to 6.18 by woaphone.
+ * Personal note: woaphone only twice real heart; 2026.9.19-????.??.?? I just want 99.
+ * buyaoqipianwowbanidanglezuihaodepengyouweiyidepengyou
+ * suiranwozhidaowobushidiyiyebushiweiyi
+ * danshiwozhendeshishikekedouzaixiangni
+ * xiwangnibuyaoqipianwowoxiangxinnide
+ */
+/*
  * Copyright (c) 2021, 2023 Linaro Limited
  */
 

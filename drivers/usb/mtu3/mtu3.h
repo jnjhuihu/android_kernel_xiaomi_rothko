@@ -222,6 +222,7 @@ struct otg_switch_mtk {
 	struct work_struct dr_work;
 	enum usb_role desired_role;
 	enum usb_role default_role;
+	enum usb_role current_role;
 	struct usb_role_switch *role_sw;
 	bool role_sw_used;
 	bool is_u3_drd;

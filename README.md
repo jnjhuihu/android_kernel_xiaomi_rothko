@@ -21,7 +21,7 @@
 | 手电筒 | 已实机验证常亮。OCP81373 常亮路径已接入外置电量计与 PPB 实际电池预算；相机拍照主闪脉冲与完整热控 ABI 仍待完善。 |
 | 音频、蜂窝与相机/媒体 | 部分实机验证。基础音频、移动数据与短信、前摄出帧及 Codec2 硬解已有实测记录；OS4 VOW 大模型共享区、全摄像头/录像、通话与 IMS 仍需逐项验收。 |
 | NFC、GNSS、传感器 | 已接入驱动与接口；完整读卡、eSE、定位与全传感器长期稳定性仍需实测验收。 |
-| KernelSU 与 pstore | 测试构建启用 KernelSU（v3.3.1）与普通 ramoops/pstore（保留重启与睡眠诊断信息）。 |
+| KernelSU 与 pstore | 测试构建启用 KernelSU 与普通 ramoops/pstore（保留重启与睡眠诊断信息）。 |
 
 ## 已知遗留与下一步
 
@@ -43,10 +43,12 @@ tools/bazel run --config=fast --jobs=8 --lto=none \
   //common:rothko_dist -- --destdir=out/rothko/dist
 ```
 
+144 Hz 整核配置可用 `//common:rothko_nogz_vhe_n12_165_rekernel_android17_defconfigs`（ACK 版本串），或 `//common:rothko_nogz_vhe_n12_165_rekernel_defconfigs`（Android 14 兼容版本串）替换上面的 `--defconfig_fragment`。这两套配置需要在 `common/firmware/rothko/` 放入对应配置片段的 `CONFIG_EXTRA_FIRMWARE` 列出的设备固件。
+
 产物位于 `out/rothko/dist/`（包含 `Image.lz4`、`vmlinux` 与少量 `.ko`）。上述配置面向 NoGZ 普通 VHE 测试环境，含 KernelSU 与诊断选项，并非生产安全配置。
 
 ## 源码来源与许可
 
 - 上游：[AOSP kernel/common](https://android.googlesource.com/kernel/common)；上游补丁规则见 [ACK 原 README](https://android.googlesource.com/kernel/common/+/76bdb627cab87dfa1d901810e22ee7fae6d3dc89/README.md)。
 - MT6989 下游参考及移植来源包含 [OnePlusOSS MT6989](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_mt6989)（`d60d564c82de298fe4909657c31c29c73ba25aba`）、[小米开源内核](https://github.com/MiCode/Xiaomi_Kernel_OpenSource)（`bsp-rothko-u-oss`）和 [MiCode MTK kernel modules](https://github.com/MiCode/MTK_kernel_modules)。
-- KernelSU 采用 v3.3.1（`0c0fdb960178fa12d80d6cbcfdcb6ad8be6a865d`），许可见 [`drivers/kernelsu/LICENSE`](drivers/kernelsu/LICENSE)。内核及第三方代码保留原版权和许可声明，参见 [`COPYING`](COPYING)、[`LICENSES/`](LICENSES/) 和各文件声明。
+- KernelSU 内置源码的默认构建版本码为 `32741`，许可见 [`drivers/kernelsu/LICENSE`](drivers/kernelsu/LICENSE)。内核及第三方代码保留原版权和许可声明，参见 [`COPYING`](COPYING)、[`LICENSES/`](LICENSES/) 和各文件声明。

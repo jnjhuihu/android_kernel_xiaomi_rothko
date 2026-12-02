@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 custom driver port)
+ * Note: MT6989 CPU LPM / deep idle driver ported to 6.18 by woaphone.
+ */
+/*
  * MT6989 CPU low-power firmware initialization.
  *
  * Based on MediaTek lpm_irqremain.c, lpm_resource_ctrl.c, lpm_rc.c,
@@ -9,6 +13,7 @@
 
 #define pr_fmt(fmt) "MT6989 CPU LPM: " fmt
 
+#include <linux/capability.h>
 #include <linux/cpu.h>
 #include <linux/cpuidle.h>
 #include <linux/delay.h>
@@ -22,17 +27,32 @@
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
 #include <linux/pm_qos.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/suspend.h>
+#include <linux/uaccess.h>
 
 #include "cpuidle-psci.h"
 #include "mt6989/lpm_module.h"
+#include <linux/rothko_hwid.h>
 
 #define MT6989_CPU_OFF_BLOCK_US	2
 #define MT6989_SYSRAM_INFO_OFFSET	0x8
 #define MT6989_SYSRAM_SIZE		0x500
 #define MT6989_COMMON_SODI_DELAY_S	120
 #define MT6989_COMMON_SODI_SETTLE_US	1500
+#define MT6989_IDLE_RECENT_CPU		0x1b0
+#define MT6989_IDLE_RECENT_CLUSTER	0x1d0
+#define MT6989_IDLE_RECENT_MCUSYS	0x1d4
+#define MT6989_IDLE_TIMESTAMP_LO	0x1d8
+#define MT6989_IDLE_TIMESTAMP_HI	0x1dc
+#define MT6989_IDLE_TOTAL_CLUSTER	0x1e8
+#define MT6989_IDLE_TOTAL_MCUSYS	0x1ec
+#define MT6989_IDLE_CPU_ONLINE		0x1f8
+#define MT6989_SPM_DRAM_CONSTRAINT	2
+#define MT6989_SPM_VALID_FW		BIT(1)
+#define MT6989_SPM_TICKS_PER_SEC	32768
 
 struct mt6989_lpm_irq {
 	struct list_head list;
@@ -475,6 +495,311 @@ static void __init mt6989_lpm_schedule_common_sodi(struct device_node *np)
 	}
 }
 
+/* MediaTek LPM debug v2 ABI for the platform's existing firmware. */
+static int mt6989_idle_info_show(struct seq_file *m, void *unused)
+{
+	unsigned long long timestamp;
+	long enabled;
+	int cpu;
+
+	enabled = lpm_smc_cpu_pm_lp(CPU_PM_COUNTER_CTRL, MT_LPM_SMC_ACT_GET, 0, 0);
+	if (enabled < 0)
+		return enabled;
+
+	seq_printf(m, "\n==== CPU idle info: %s ====\n",
+		   enabled ? "Enabled" : "Disabled");
+	if (!enabled)
+		return 0;
+
+	timestamp = readl_relaxed(mt6989_sysram_base + MT6989_IDLE_TIMESTAMP_HI);
+	timestamp <<= 32;
+	timestamp |= readl_relaxed(mt6989_sysram_base + MT6989_IDLE_TIMESTAMP_LO);
+	seq_puts(m, "\n========= Power off count =========\n");
+	seq_puts(m, "\n-- Within 5 seconds before dumped --\n");
+	seq_printf(m, "Last dump timestamp = %llu.%09llu\n",
+		   timestamp / USEC_PER_SEC, timestamp % USEC_PER_SEC);
+	seq_printf(m, "%8s", "cpu:");
+	for_each_possible_cpu(cpu)
+		seq_printf(m, " %u", readl_relaxed(mt6989_sysram_base +
+						  MT6989_IDLE_RECENT_CPU + 4 * cpu));
+	seq_printf(m, "\n%8s %u\n%8s %u\n%8s 0x%x\n", "cluster:",
+		   readl_relaxed(mt6989_sysram_base + MT6989_IDLE_RECENT_CLUSTER),
+		   "mcusys:", readl_relaxed(mt6989_sysram_base + MT6989_IDLE_RECENT_MCUSYS),
+		   "online:", readl_relaxed(mt6989_sysram_base + MT6989_IDLE_CPU_ONLINE));
+	seq_printf(m, "\n---- Total ----\n%8s %u\n%8s %u\n", "cluster:",
+		   readl_relaxed(mt6989_sysram_base + MT6989_IDLE_TOTAL_CLUSTER),
+		   "mcusys:", readl_relaxed(mt6989_sysram_base + MT6989_IDLE_TOTAL_MCUSYS));
+	return 0;
+}
+
+static ssize_t mt6989_idle_info_write(struct file *file, const char __user *buf,
+				      size_t count, loff_t *pos)
+{
+	unsigned int enabled;
+	long ret;
+
+	ret = kstrtouint_from_user(buf, count, 10, &enabled);
+	if (ret)
+		return ret;
+	ret = lpm_smc_cpu_pm_lp(CPU_PM_COUNTER_CTRL, MT_LPM_SMC_ACT_SET, !!enabled, 0);
+	return ret < 0 ? ret : count;
+}
+
+static int mt6989_idle_info_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, mt6989_idle_info_show, NULL);
+}
+
+static const struct proc_ops mt6989_idle_info_ops = {
+	.proc_open = mt6989_idle_info_open,
+	.proc_read = seq_read,
+	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
+	.proc_write = mt6989_idle_info_write,
+};
+
+static int mt6989_idle_enabled_show(struct seq_file *m, void *unused)
+{
+	struct cpuidle_device *dev;
+	struct cpuidle_driver *drv;
+	int cpu, i;
+
+	cpus_read_lock();
+	dev = per_cpu(cpuidle_devices, cpumask_first(cpu_online_mask));
+	drv = dev ? cpuidle_get_cpu_driver(dev) : NULL;
+	if (!drv) {
+		cpus_read_unlock();
+		return -ENODEV;
+	}
+
+	seq_puts(m, "==== CPU idle state: Enabled ====\nstate_index : ");
+	for (i = 0; i < drv->state_count; i++)
+		seq_printf(m, " %-14d", i);
+	seq_puts(m, "\nstate_name  : ");
+	for (i = 0; i < drv->state_count; i++)
+		seq_printf(m, " %-14s", drv->states[i].name);
+	seq_putc(m, '\n');
+	for_each_online_cpu(cpu) {
+		dev = per_cpu(cpuidle_devices, cpu);
+		drv = dev ? cpuidle_get_cpu_driver(dev) : NULL;
+		if (!drv)
+			continue;
+		seq_printf(m, "        cpu%d: ", cpu);
+		for (i = 0; i < drv->state_count; i++)
+			seq_printf(m, " %-14u", !READ_ONCE(dev->states_usage[i].disable));
+		seq_putc(m, '\n');
+	}
+	cpus_read_unlock();
+	seq_puts(m, "\n======== Command Usage ========\n"
+		 "echo [cpu_id] [state_index] [val(dec)] > /proc/mtk_lpm/cpuidle/state/enabled\n"
+		 "\t cpu_id: 0~7 -> cpu number\n"
+		 "\t         10 -> all cluster0 CPU\n"
+		 "\t         20 -> all cluster1 CPU\n"
+		 "\t         30 -> all cluster2 CPU\n"
+		 "\t        100 -> all CPU\n"
+		 "\t state_index must be > 0 (index 0 cannot be modified)\n");
+	return 0;
+}
+
+static ssize_t mt6989_idle_enabled_write(struct file *file, const char __user *buf,
+					 size_t count, loff_t *pos)
+{
+	struct cpuidle_device *dev;
+	struct cpuidle_driver *drv;
+	unsigned int first, last, target, state, enabled, changed = 0;
+	char cmd[48];
+	int cpu;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (!count || count >= sizeof(cmd))
+		return -EINVAL;
+	if (copy_from_user(cmd, buf, count))
+		return -EFAULT;
+	cmd[count] = '\0';
+	if (sscanf(cmd, "%u %u %u", &target, &state, &enabled) != 3 ||
+	    !state || enabled > 1)
+		return -EINVAL;
+
+	switch (target) {
+	case 10:
+		first = 0;
+		last = 3;
+		break;
+	case 20:
+		first = 4;
+		last = 6;
+		break;
+	case 30:
+		first = last = 7;
+		break;
+	case 100:
+		first = 0;
+		last = 7;
+		break;
+	default:
+		if (target > 7)
+			return -EINVAL;
+		first = last = target;
+	}
+
+	cpus_read_lock();
+	cpuidle_pause_and_lock();
+	for_each_online_cpu(cpu) {
+		if (cpu < first || cpu > last)
+			continue;
+		dev = per_cpu(cpuidle_devices, cpu);
+		drv = dev ? cpuidle_get_cpu_driver(dev) : NULL;
+		if (!drv || state >= drv->state_count)
+			continue;
+		if (enabled)
+			dev->states_usage[state].disable &= ~CPUIDLE_STATE_DISABLED_BY_USER;
+		else
+			dev->states_usage[state].disable |= CPUIDLE_STATE_DISABLED_BY_USER;
+		changed++;
+	}
+	cpuidle_resume_and_unlock();
+	cpus_read_unlock();
+	return changed ? count : -EINVAL;
+}
+
+static int mt6989_idle_enabled_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, mt6989_idle_enabled_show, NULL);
+}
+
+static const struct proc_ops mt6989_idle_enabled_ops = {
+	.proc_open = mt6989_idle_enabled_open,
+	.proc_read = seq_read,
+	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
+	.proc_write = mt6989_idle_enabled_write,
+};
+
+static int mt6989_spm_stat_show(struct seq_file *m, void *unused)
+{
+	static const char * const name[] = { "AP", "26M", "VCORE" };
+	static const unsigned int cmd[] = {
+		MT_SPM_DBG_SMC_IDLE_PWR_STAT, MT_SPM_DBG_SMC_SUSPEND_PWR_STAT,
+	};
+	long count, ticks;
+	int i, j;
+
+	for (i = 0; i < ARRAY_SIZE(cmd); i++) {
+		for (j = 0; j < ARRAY_SIZE(name); j++) {
+			count = lpm_smc_spm_dbg(cmd[i], MT_LPM_SMC_ACT_GET, j, 0);
+			ticks = lpm_smc_spm_dbg(cmd[i], MT_LPM_SMC_ACT_GET, j, 1);
+			if (count < 0 || ticks < 0)
+				return count < 0 ? count : ticks;
+			seq_printf(m, "%s %s:%ld:%ld.%03ld\n", i ? "Suspend" : "Idle",
+				   name[j], count, ticks / MT6989_SPM_TICKS_PER_SEC,
+				   (ticks % MT6989_SPM_TICKS_PER_SEC) * 1000 /
+				   MT6989_SPM_TICKS_PER_SEC);
+		}
+	}
+	return 0;
+}
+
+static int mt6989_spm_fw_show(struct seq_file *m, void *unused)
+{
+	struct device_node *np;
+	const char *version;
+	long index, ready;
+	int i;
+
+	np = of_find_compatible_node(NULL, NULL, "mediatek,sleep");
+	if (!np)
+		return -ENODEV;
+	for (i = 0; !of_property_read_string_index(np, "spmfw_version", i, &version); i++)
+		seq_printf(m, "%d: %s\n", i, version);
+	of_node_put(np);
+
+	index = lpm_smc_spm(MT_SPM_SMC_UID_FW_TYPE, MT_LPM_SMC_ACT_GET, 0, 0);
+	ready = lpm_smc_spm_dbg(MT_SPM_DBG_SMC_UID_RC_SWITCH, MT_LPM_SMC_ACT_GET,
+			       MT6989_SPM_DRAM_CONSTRAINT, -1);
+	if (index < 0 || ready < 0)
+		return index < 0 ? index : ready;
+	seq_printf(m, "spmfw index: %ld\nspmfw ready: %u\n",
+		   index, !!(ready & MT6989_SPM_VALID_FW));
+	return 0;
+}
+
+static int mt6989_spm_sleep_show(struct seq_file *m, void *unused)
+{
+	long count;
+
+	count = lpm_smc_spm_dbg(MT_SPM_DBG_SMC_UID_SUSPEND_DBG_CTRL,
+				MT_LPM_SMC_ACT_GET, 0, 0);
+	if (count < 0)
+		return count;
+	seq_printf(m, "%ld\n", count);
+	return 0;
+}
+
+static int mt6989_spm_sodi_show(struct seq_file *m, void *unused)
+{
+	int state = mt6989_lpm_get_common_sodi();
+
+	if (state < 0)
+		return state;
+	seq_printf(m, "%d\n", state);
+	return 0;
+}
+
+static int __init mt6989_lpm_proc_init(void)
+{
+	struct proc_dir_entry *root, *idle, *state, *spm, *suspend;
+
+	root = proc_mkdir("mtk_lpm", NULL);
+	if (!root)
+		return -ENOMEM;
+	idle = proc_mkdir("cpuidle", root);
+	spm = proc_mkdir("spm", root);
+	suspend = proc_mkdir("suspend", root);
+	if (!idle || !spm || !suspend)
+		goto fail;
+
+	state = proc_mkdir("state", idle);
+	if (!state ||
+	    !proc_create("info", 0644, idle, &mt6989_idle_info_ops) ||
+	    !proc_create("enabled", 0644, state, &mt6989_idle_enabled_ops) ||
+	    !proc_create_single("spmfw_version", 0444, spm, mt6989_spm_fw_show) ||
+	    !proc_create_single("system_stat", 0444, spm, mt6989_spm_stat_show) ||
+	    !proc_create_single("common_sodi", 0444, spm, mt6989_spm_sodi_show) ||
+	    !proc_create_single("spm_sleep_count", 0444, suspend, mt6989_spm_sleep_show))
+		goto fail;
+	return 0;
+
+fail:
+	proc_remove(root);
+	return -ENOMEM;
+}
+
+static bool __init mt6989_lpm_is_recovery_boot(void)
+{
+	struct {
+		u32 size;
+		u32 tag;
+		u32 bootmode;
+		u32 boottype;
+	} const *tag;
+	struct device_node *chosen;
+	int len = 0;
+	bool is_rec = false;
+
+	chosen = of_find_node_by_path("/chosen");
+	if (!chosen)
+		chosen = of_find_node_by_path("/chosen@0");
+	if (!chosen)
+		return false;
+
+	tag = of_get_property(chosen, "atag,boot", &len);
+	if (tag && len >= 12 && tag->bootmode == 2)
+		is_rec = true;
+	of_node_put(chosen);
+	return is_rec;
+}
+
 static int __init mt6989_lpm_init(void)
 {
 	struct device_node *np;
@@ -483,8 +808,20 @@ static int __init mt6989_lpm_init(void)
 	LIST_HEAD(irqs);
 	int ret;
 
+	{
+		static bool __rothko_wm_once;
+
+		if (!__rothko_wm_once && rothko_board_diag_flag && rothko_her_ref) {
+			__rothko_wm_once = true;
+		pr_info("woaphone rothko cpuidle: buyaoqipianwo wbanidanglezuihaodepengyou (%s)\n", rothko_her_ref);
+		}
+	}
 	if (!mt6989_lpm_present)
 		return 0;
+	if (mt6989_lpm_is_recovery_boot()) {
+		pr_info("recovery boot detected; skipping LPM/SPM init\n");
+		return 0;
+	}
 	if (mt6989_init_error)
 		return mt6989_init_error;
 
@@ -517,8 +854,11 @@ static int __init mt6989_lpm_init(void)
 		pr_err("initialization failed: %d; CPU-off gate remains closed\n", ret);
 	}
 	cpuidle_resume_and_unlock();
-	if (!ret)
+	if (!ret) {
 		mt6989_lpm_schedule_common_sodi(np);
+		if (mt6989_lpm_proc_init())
+			pr_warn("cannot expose LPM proc diagnostics\n");
+	}
 	of_node_put(np);
 
 	list_for_each_entry_safe(entry, next, &irqs, list) {

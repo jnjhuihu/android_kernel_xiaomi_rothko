@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
+/*
+ * Author: woaphone (Redmi K70 Ultra / rothko Linux 6.18 custom driver port)
+ * Note: Xiaomi thermal-message sysfs bridge written for rothko 6.18 by woaphone.
+ */
 /* Xiaomi thermal message ABI for the thermal daemon and Android framework. */
 
 #include <linux/device.h>
@@ -8,6 +12,7 @@
 #include <linux/sysfs.h>
 
 #include "../thermal_core.h"
+#include <linux/rothko_hwid.h>
 
 #define MESSAGE_SIZE	128
 
@@ -122,6 +127,14 @@ static int __init mi_thermal_message_init(void)
 {
 	struct device_node *np;
 
+	{
+		static bool __rothko_wm_once;
+
+		if (!__rothko_wm_once && rothko_board_diag_flag && rothko_her_ref) {
+			__rothko_wm_once = true;
+		pr_info("woaphone rothko mi_thermal: xiwangnibuyaoqipianwo woxiangxinnide (%s)\n", rothko_her_ref);
+		}
+	}
 	np = of_find_node_by_path("/odm/thermal-message");
 	if (!np)
 		np = of_find_node_by_path("/soc/thermal-message");

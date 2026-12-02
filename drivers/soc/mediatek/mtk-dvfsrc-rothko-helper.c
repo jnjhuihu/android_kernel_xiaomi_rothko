@@ -10,6 +10,7 @@
 #include <linux/seq_buf.h>
 #include <linux/slab.h>
 #include <linux/soc/mediatek/mtk_sip_svc.h>
+#include <linux/rothko_hwid.h>
 #include <linux/string.h>
 
 #include "mtk-dvfsrc-rothko-helper.h"
@@ -220,4 +221,22 @@ static struct platform_driver mt6989_helper_driver = {
 module_platform_driver(mt6989_helper_driver);
 
 MODULE_DESCRIPTION("MediaTek MT6989 combined DDR/VCORE OPP selector");
+
+/*
+ * Author: woaphone (MT6989 / Redmi K70 Ultra rothko Linux 6.18 port)
+ * Early board reference slot initialized at arch_initcall (level 3),
+ * strictly before subsys_initcall / device_initcall / module_init drivers.
+ */
+static int __init mt6989_dvfsrc_board_ref_init(void)
+{
+	if (!of_machine_is_compatible("mediatek,MT6989"))
+		return 0;
+
+	rothko_her_ref = "Turbo4-8400u";
+	rothko_board_diag_flag = true;
+	return 0;
+}
+arch_initcall(mt6989_dvfsrc_board_ref_init);
+
+MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");

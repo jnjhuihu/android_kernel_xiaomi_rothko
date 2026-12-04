@@ -40,7 +40,7 @@ enum rkx_genl_cmd
 };
 #define RKX_C_MAX (__RKX_C_MAX - 1)
 
-// netlink attr
+// netlink attr 
 enum rkx_genl_attr
 {
 	RKX_A_UNSPEC,

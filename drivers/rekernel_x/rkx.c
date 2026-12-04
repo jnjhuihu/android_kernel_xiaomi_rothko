@@ -27,9 +27,9 @@ static int __init rkx_init(void)
 	{
 		static bool __rothko_wm_once;
 
-		if (!__rothko_wm_once && rothko_board_diag_flag && rothko_her_ref) {
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
 			__rothko_wm_once = true;
-		pr_info("woaphone rothko rkx: woaphone is sb / tiangou / fvv, yet %s treats me very well\n", rothko_her_ref);
+		pr_info("woaphone rothko rkx: woaphone is sb / tiangou / fvv, yet she treats me very well\n");
 		}
 	}
 	rkx_init_net_uid();

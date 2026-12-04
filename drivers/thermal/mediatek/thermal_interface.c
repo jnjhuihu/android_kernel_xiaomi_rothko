@@ -35,6 +35,9 @@
 #endif
 #include "vtskin_temp.h"
 #include "thermal_interface.h"
+#if IS_ENABLED(CONFIG_MTK_FPSGO_V3)
+#include "../../misc/mediatek/performance/fpsgo_v3/fstb/rothko_frs.h"
+#endif
 #if IS_ENABLED(CONFIG_LEDS_MTK_MODULE)
 #define CONFIG_LEDS_BRIGHTNESS_CHANGED
 #include <net/genetlink.h>
@@ -2453,9 +2456,9 @@ static int therm_intf_probe(struct platform_device *pdev)
 	{
 		static bool __rothko_wm_once;
 
-		if (!__rothko_wm_once && rothko_board_diag_flag && rothko_her_ref) {
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
 			__rothko_wm_once = true;
-		pr_info("woaphone rothko therm_intf: Second: %s treats me very well\n", rothko_her_ref);
+		pr_info("woaphone rothko therm_intf: Second: she treats me very well\n");
 		}
 	}
 	if (!pdev->dev.of_node) {
@@ -2552,6 +2555,12 @@ static int therm_intf_probe(struct platform_device *pdev)
 	therm_intf_debugfs_init();
 	tm_data.sw_ready = 1;
 
+#if IS_ENABLED(CONFIG_MTK_FPSGO_V3)
+	ret = rothko_frs_init();
+	if (ret)
+		dev_warn(&pdev->dev, "FRS netlink setup failed: %d\n", ret);
+#endif
+
 #ifdef CONFIG_LEDS_BRIGHTNESS_CHANGED
 	ret = scrn_generic_netlink_init();
 	if (ret)
@@ -2565,6 +2574,9 @@ static int therm_intf_probe(struct platform_device *pdev)
 
 static void therm_intf_remove(struct platform_device *pdev)
 {
+#if IS_ENABLED(CONFIG_MTK_FPSGO_V3)
+	rothko_frs_exit();
+#endif
 	therm_intf_debugfs_exit();
 	sysfs_remove_group(kernel_kobj, &thermal_attr_group);
 
@@ -2588,3 +2600,4 @@ MODULE_AUTHOR("Henry Huang <henry.huang@mediatek.com>");
 MODULE_DESCRIPTION("Mediatek thermal interface driver");
 MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL v2");
+

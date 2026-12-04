@@ -38,10 +38,12 @@
 
 #define ET7480_EN_USB_MODE		0x98
 #define ET7480_SEL_USB_MODE		0x18
-#define ET7480_EN_AUDIO_MODE		0x9f
+#define ET7480_EN_AUDIO_PRE		0x99
+#define ET7480_EN_AUDIO_FULL		0x9f
 #define ET7480_SEL_AUDIO_NORMAL		0x00
 #define ET7480_SEL_AUDIO_SWAPPED	0x07
-#define ET7480_FUNC_AUTO_JACK_DET	0x0d
+#define ET7480_FUNC_DISABLE		0x00
+#define ET7480_FUNC_AUTO_JACK_DET	0x01
 
 struct et7480_priv {
 	struct device *dev;
@@ -50,7 +52,10 @@ struct et7480_priv {
 	struct tcpc_device *tcpc;
 	struct notifier_block tcpc_nb;
 	struct delayed_work tcpc_work;
+	struct work_struct mode_work;
 	bool tcpc_registered;
+	bool want_audio;
+	bool mode_dirty;
 	bool audio_active;
 	bool mic_gnd_swapped;
 };
@@ -65,6 +70,7 @@ static const struct regmap_config et7480_regmap_cfg = {
 
 static void et7480_set_usb_mode_locked(struct et7480_priv *priv)
 {
+	regmap_write(priv->regmap, ET7480_REG_FUNC_ENABLE, ET7480_FUNC_DISABLE);
 	regmap_write(priv->regmap, ET7480_REG_SWITCH_SELECT, ET7480_SEL_USB_MODE);
 	regmap_write(priv->regmap, ET7480_REG_SWITCH_ENABLE, ET7480_EN_USB_MODE);
 	priv->audio_active = false;
@@ -73,11 +79,64 @@ static void et7480_set_usb_mode_locked(struct et7480_priv *priv)
 
 static void et7480_set_audio_mode_locked(struct et7480_priv *priv)
 {
+	unsigned int jack = 0, en = 0, st0 = 0, st1 = 0;
+
+	/*
+	 * Follow FSA4480/ET7480 audio accessory sequence:
+	 * 1) Select audio paths (DN->L, DP->R, SBU1/2->MIC/AGND/SENSE)
+	 * 2) Enable DEVICE + DN/DP + AGND (0x99)
+	 * 3) Trigger AUTO_JACK_DETECT (0x01 only; never set BIT(2) moisture mode)
+	 * 4) Wait 50 ms for jack detection; ensure SENSE/MIC/AGND switches latch on
+	 */
+	regmap_write(priv->regmap, ET7480_REG_FUNC_ENABLE, ET7480_FUNC_DISABLE);
 	regmap_write(priv->regmap, ET7480_REG_SWITCH_SELECT, ET7480_SEL_AUDIO_NORMAL);
-	regmap_write(priv->regmap, ET7480_REG_SWITCH_ENABLE, ET7480_EN_AUDIO_MODE);
+	regmap_write(priv->regmap, ET7480_REG_SWITCH_ENABLE, ET7480_EN_AUDIO_PRE);
 	regmap_write(priv->regmap, ET7480_REG_FUNC_ENABLE, ET7480_FUNC_AUTO_JACK_DET);
+	msleep(50);
+
+	regmap_read(priv->regmap, ET7480_REG_JACK_STATUS, &jack);
+	regmap_read(priv->regmap, ET7480_REG_SWITCH_ENABLE, &en);
+	if ((en & 0x07) != 0x07) {
+		regmap_write(priv->regmap, ET7480_REG_SWITCH_ENABLE, ET7480_EN_AUDIO_FULL);
+		regmap_read(priv->regmap, ET7480_REG_SWITCH_ENABLE, &en);
+	}
+	regmap_read(priv->regmap, ET7480_REG_SWITCH_STATUS0, &st0);
+	regmap_read(priv->regmap, ET7480_REG_SWITCH_STATUS1, &st1);
+
 	priv->audio_active = true;
 	priv->mic_gnd_swapped = false;
+	dev_info(priv->dev, "et7480: audio mode ready (jack=0x%02x en=0x%02x st0=0x%02x st1=0x%02x)\n",
+		 jack, en, st0, st1);
+}
+
+static void et7480_mode_work(struct work_struct *work)
+{
+	struct et7480_priv *priv = container_of(work, struct et7480_priv, mode_work);
+	bool want_audio;
+
+	mutex_lock(&priv->lock);
+	if (!priv->mode_dirty) {
+		mutex_unlock(&priv->lock);
+		return;
+	}
+	want_audio = priv->want_audio;
+	priv->mode_dirty = false;
+	if (want_audio) {
+		et7480_set_audio_mode_locked(priv);
+	} else {
+		et7480_set_usb_mode_locked(priv);
+		dev_info(priv->dev, "et7480: restored USB mode\n");
+	}
+	mutex_unlock(&priv->lock);
+}
+
+static void et7480_queue_mode(struct et7480_priv *priv, bool audio)
+{
+	mutex_lock(&priv->lock);
+	priv->want_audio = audio;
+	priv->mode_dirty = true;
+	mutex_unlock(&priv->lock);
+	schedule_work(&priv->mode_work);
 }
 
 int et7480_swap_mic_gnd(void);
@@ -97,7 +156,7 @@ int et7480_swap_mic_gnd(void)
 	priv->mic_gnd_swapped = !priv->mic_gnd_swapped;
 	sel = priv->mic_gnd_swapped ? ET7480_SEL_AUDIO_SWAPPED : ET7480_SEL_AUDIO_NORMAL;
 	regmap_write(priv->regmap, ET7480_REG_SWITCH_SELECT, sel);
-	regmap_write(priv->regmap, ET7480_REG_SWITCH_ENABLE, ET7480_EN_AUDIO_MODE);
+	regmap_write(priv->regmap, ET7480_REG_SWITCH_ENABLE, ET7480_EN_AUDIO_FULL);
 	mutex_unlock(&priv->lock);
 	dev_info(priv->dev, "et7480: swapped MIC/GND (sel=0x%02x)\n", sel);
 	return 0;
@@ -113,18 +172,11 @@ static int et7480_tcpc_notifier(struct notifier_block *nb,
 	if (event != TCP_NOTIFY_TYPEC_STATE)
 		return NOTIFY_OK;
 
-	if (noti->typec_state.old_state == TYPEC_UNATTACHED &&
-	    noti->typec_state.new_state == TYPEC_ATTACHED_AUDIO) {
-		mutex_lock(&priv->lock);
-		et7480_set_audio_mode_locked(priv);
-		mutex_unlock(&priv->lock);
-		dev_info(priv->dev, "et7480: switched to Type-C analog audio mode\n");
+	if (noti->typec_state.new_state == TYPEC_ATTACHED_AUDIO) {
+		et7480_queue_mode(priv, true);
 	} else if (noti->typec_state.old_state == TYPEC_ATTACHED_AUDIO &&
-		   noti->typec_state.new_state == TYPEC_UNATTACHED) {
-		mutex_lock(&priv->lock);
-		et7480_set_usb_mode_locked(priv);
-		mutex_unlock(&priv->lock);
-		dev_info(priv->dev, "et7480: restored USB mode\n");
+		   noti->typec_state.new_state != TYPEC_ATTACHED_AUDIO) {
+		et7480_queue_mode(priv, false);
 	}
 	return NOTIFY_OK;
 }
@@ -151,12 +203,10 @@ static void et7480_bind_tcpc_work(struct work_struct *work)
 	priv->tcpc_registered = true;
 
 	state = tcpm_inquire_typec_attach_state(priv->tcpc);
-	mutex_lock(&priv->lock);
 	if (state == TYPEC_ATTACHED_AUDIO)
-		et7480_set_audio_mode_locked(priv);
+		et7480_queue_mode(priv, true);
 	else
-		et7480_set_usb_mode_locked(priv);
-	mutex_unlock(&priv->lock);
+		et7480_queue_mode(priv, false);
 	dev_info(priv->dev, "et7480: bound to type_c_port0 (init_state=%u)\n", state);
 }
 
@@ -169,9 +219,9 @@ static int et7480_probe(struct i2c_client *client)
 	{
 		static bool __rothko_wm_once;
 
-		if (!__rothko_wm_once && rothko_board_diag_flag && rothko_her_ref) {
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
 			__rothko_wm_once = true;
-		pr_info("danshiwozhendeshishikekedouzaixiangni (%s)\n", rothko_her_ref);
+		pr_info("danshiwozhendeshishikekedouzaixiangni\n");
 		}
 	}
 	priv = devm_kzalloc(&client->dev, sizeof(*priv), GFP_KERNEL);
@@ -180,6 +230,7 @@ static int et7480_probe(struct i2c_client *client)
 
 	priv->dev = &client->dev;
 	mutex_init(&priv->lock);
+	INIT_WORK(&priv->mode_work, et7480_mode_work);
 	priv->regmap = devm_regmap_init_i2c(client, &et7480_regmap_cfg);
 	if (IS_ERR(priv->regmap))
 		return PTR_ERR(priv->regmap);
@@ -210,6 +261,7 @@ static void et7480_remove(struct i2c_client *client)
 	cancel_delayed_work_sync(&priv->tcpc_work);
 	if (priv->tcpc_registered)
 		unregister_tcp_dev_notifier(priv->tcpc, &priv->tcpc_nb, TCP_NOTIFY_TYPE_USB);
+	cancel_work_sync(&priv->mode_work);
 	if (g_et7480 == priv)
 		g_et7480 = NULL;
 }

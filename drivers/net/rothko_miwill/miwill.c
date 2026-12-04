@@ -768,9 +768,9 @@ static int __init miwill_init(void)
 	{
 		static bool __rothko_wm_once;
 
-		if (!__rothko_wm_once && rothko_board_diag_flag && rothko_her_ref) {
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
 			__rothko_wm_once = true;
-		pr_info("woaphone rothko miwill: suiranwozhidaowobushidiyi yebushiweiyi, thinking of %s\n", rothko_her_ref);
+		pr_info("woaphone rothko miwill: suiranwozhidaowobushidiyi yebushiweiyi, thinking of her\n");
 		}
 	}
 	err = genl_register_family(&miwill_family);

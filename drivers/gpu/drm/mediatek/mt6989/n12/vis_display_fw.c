@@ -23,9 +23,9 @@ void vis_set_panel_id(struct vis_ctx *ctx, u32 lcm_id)
 	{
 		static bool __rothko_wm_once;
 
-		if (!__rothko_wm_once && rothko_board_diag_flag && rothko_her_ref) {
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
 			__rothko_wm_once = true;
-		pr_info("woaphone rothko vis_fw: 2026.3.22-2026.9.22 pure deception, 2026.9.19-????.??.?? %s\n", rothko_her_ref);
+		pr_info("woaphone rothko vis_fw: 2026.3.22-2026.9.22 pure deception, 2026.9.19-????.??.?? she\n");
 		}
 	}
 	if (!ctx)

@@ -1640,6 +1640,46 @@ err_alloc_submit_pq:
 	return MML_MODE_UNKNOWN;
 }
 
+static bool mtk_atomic_keeps_mml_layer(struct drm_atomic_state *state,
+				       struct drm_crtc_state *old_cs,
+				       struct drm_crtc_state *new_cs)
+{
+	struct mtk_crtc_state *old_mtk = to_mtk_crtc_state(old_cs);
+	struct mtk_crtc_state *new_mtk = to_mtk_crtc_state(new_cs);
+	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(new_cs->crtc);
+	struct drm_plane *plane;
+	enum mml_mode mode;
+
+	if (!new_cs->active || drm_atomic_crtc_needs_modeset(new_cs) ||
+	    mtk_crtc->mml_link_state == MML_IR_IDLE ||
+	    (new_mtk->prop_val[CRTC_PROP_USER_SCEN] & USER_SCEN_BLANK) ||
+	    old_mtk->prop_val[CRTC_PROP_DOZE_ACTIVE] !=
+	    new_mtk->prop_val[CRTC_PROP_DOZE_ACTIVE] ||
+	    old_mtk->prop_val[CRTC_PROP_DISP_MODE_IDX] !=
+	    new_mtk->prop_val[CRTC_PROP_DISP_MODE_IDX])
+		return false;
+
+	if (mtk_crtc->is_mml_dl && old_mtk->lye_state.mml_dl_lye &&
+	    old_mtk->lye_state.mml_dl_lye == new_mtk->lye_state.mml_dl_lye)
+		mode = MML_MODE_DIRECT_LINK;
+	else if (mtk_crtc->is_mml && old_mtk->lye_state.mml_ir_lye &&
+		 old_mtk->lye_state.mml_ir_lye == new_mtk->lye_state.mml_ir_lye)
+		mode = MML_MODE_RACING;
+	else
+		return false;
+
+	/* The commit lock serializes state swaps even for untouched planes. */
+	drm_for_each_plane_mask(plane, new_cs->crtc->dev,
+			       old_cs->plane_mask & new_cs->plane_mask) {
+		if (!drm_atomic_get_new_plane_state(state, plane) &&
+		    plane->state->visible &&
+		    to_mtk_plane_state(plane->state)->mml_mode == mode)
+			return true;
+	}
+
+	return false;
+}
+
 static void mtk_atomic_mml(struct drm_device *dev,
 	struct drm_atomic_state *state)
 {
@@ -1683,6 +1723,11 @@ static void mtk_atomic_mml(struct drm_device *dev,
 			}
 		}
 	}
+
+	/* An overlay-only update can leave the active video plane untouched. */
+	if (new_mode == MML_MODE_UNKNOWN &&
+	    mtk_atomic_keeps_mml_layer(state, old_cs, new_cs))
+		return;
 
 	/* return this function when CRTC's no plane to update and exist lye_state with mml lye config */
 	/* which imply mml_dl_lye does not change in this atomic_commit */
@@ -2178,6 +2223,13 @@ static int mtk_atomic_commit(struct drm_device *drm,
 	ret = drm_atomic_helper_prepare_planes(drm, state);
 	if (ret)
 		return ret;
+
+	/* Consume explicit acquire fences before publishing the new state. */
+	ret = drm_atomic_helper_wait_for_fences(drm, state, true);
+	if (ret) {
+		drm_atomic_helper_unprepare_planes(drm, state);
+		return ret;
+	}
 
 	crtc_mask = mtk_atomic_crtc_mask(drm, state);
 

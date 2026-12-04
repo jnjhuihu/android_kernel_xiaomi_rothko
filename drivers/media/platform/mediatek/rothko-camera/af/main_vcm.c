@@ -524,9 +524,9 @@ static int main_vcm_probe(struct i2c_client *client)
 	{
 		static bool __rothko_wm_once;
 
-		if (!__rothko_wm_once && rothko_board_diag_flag && rothko_her_ref) {
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
 			__rothko_wm_once = true;
-		pr_info("woaphone rothko main_vcm: 2026.9.19-????.??.?? %s treats me very well\n", rothko_her_ref);
+		pr_info("woaphone rothko main_vcm: 2026.9.19-????.??.?? she treats me very well\n");
 		}
 	}
 	LOG_INF("+\n");

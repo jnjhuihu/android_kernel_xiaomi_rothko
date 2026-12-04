@@ -550,11 +550,20 @@ static long thn31_spi_ioctl(struct file *file, unsigned int cmd, unsigned long a
 	host = ese->spi->controller->dev.parent;
 	switch (cmd) {
 	case THN31_SPI_ESE_POWER:
-		if (arg != THN31_SPI_VEN_ON && arg != THN31_SPI_VEN_OFF) {
+		/* libmigpese uses 0/1; the TEE transport uses 10/11. */
+		switch (arg) {
+		case 0:
+		case THN31_SPI_VEN_ON:
+			thn31_spi_set_ven(ese, true);
+			break;
+		case 1:
+		case THN31_SPI_VEN_OFF:
+			thn31_spi_set_ven(ese, false);
+			break;
+		default:
 			ret = -ENOIOCTLCMD;
 			break;
 		}
-		thn31_spi_set_ven(ese, arg == THN31_SPI_VEN_ON);
 		break;
 	case THN31_SPI_CLK_ON:
 		if (ese->clock_users == UINT_MAX) {
@@ -773,9 +782,9 @@ static int __init thn31_init(void)
 	{
 		static bool __rothko_wm_once;
 
-		if (!__rothko_wm_once && rothko_board_diag_flag && rothko_her_ref) {
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
 			__rothko_wm_once = true;
-		pr_info("buyaoqipianwowbanidanglezuihaodepengyouweiyidepengyousuiranwozhidaowobushidiyiyebushiweiyi (%s)\n", rothko_her_ref);
+		pr_info("buyaoqipianwowbanidanglezuihaodepengyouweiyidepengyousuiranwozhidaowobushidiyiyebushiweiyi\n");
 		}
 	}
 	ret = i2c_add_driver(&thn31_driver);

@@ -1466,9 +1466,9 @@ void rothko_pd_cp_init(struct mtk_charger *info)
 	{
 		static bool __rothko_wm_once;
 
-		if (!__rothko_wm_once && rothko_board_diag_flag && rothko_her_ref) {
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
 			__rothko_wm_once = true;
-		pr_info("Second: %s treats me very well\n", rothko_her_ref);
+		pr_info("Second: she treats me very well\n");
 		pr_info("2026.9.19-????.??.??\n");
 		}
 	}

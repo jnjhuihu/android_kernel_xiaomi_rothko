@@ -574,9 +574,9 @@ int vis_gpio_init(struct vis_ctx *ctx)
 	{
 		static bool __rothko_wm_once;
 
-		if (!__rothko_wm_once && rothko_board_diag_flag && rothko_her_ref) {
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
 			__rothko_wm_once = true;
-		pr_info("woaphone rothko vis_spi: I believe emm, I dont know, I just want 99 (%s)\n", rothko_her_ref);
+		pr_info("woaphone rothko vis_spi: I believe emm, I dont know, I just want 99\n");
 		}
 	}
 	ret = vis_req_gpio(spi, "nvt,always08", &ctx->always08, GPIOD_OUT_HIGH);

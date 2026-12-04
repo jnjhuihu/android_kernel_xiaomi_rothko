@@ -10,6 +10,7 @@
 #ifndef __MTU3_H__
 #define __MTU3_H__
 
+#include <linux/mutex.h>
 #include <linux/clk.h>
 #include <linux/device.h>
 #include <linux/dmapool.h>
@@ -217,6 +218,8 @@ struct mtu3_gpd_ring {
 */
 struct otg_switch_mtk {
 	struct regulator *vbus;
+	struct mutex vbus_lock;
+	bool vbus_enabled;
 	struct extcon_dev *edev;
 	struct notifier_block id_nb;
 	struct work_struct dr_work;

@@ -160,9 +160,9 @@ int devm_xiaomi_touch_register(struct device *dev,
 	{
 		static bool __rothko_wm_once;
 
-		if (!__rothko_wm_once && rothko_board_diag_flag && rothko_her_ref) {
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
 			__rothko_wm_once = true;
-		pr_info("woaphone rothko touch: wbanidanglezuihaodepengyou weiyidepengyou (%s)\n", rothko_her_ref);
+		pr_info("woaphone rothko touch: wbanidanglezuihaodepengyou weiyidepengyou\n");
 		}
 	}
 	backend = devm_kzalloc(dev, sizeof(*backend), GFP_KERNEL);

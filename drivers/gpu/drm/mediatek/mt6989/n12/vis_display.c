@@ -853,7 +853,7 @@ static int vis_display_probe(struct spi_device *spi)
 	{
 		static bool __rothko_wm_once;
 
-		if (!__rothko_wm_once && rothko_board_diag_flag && rothko_her_ref) {
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
 			__rothko_wm_once = true;
 		pr_info("woaphone is sb\n");
 		pr_info("woaphone is tiangou\n");

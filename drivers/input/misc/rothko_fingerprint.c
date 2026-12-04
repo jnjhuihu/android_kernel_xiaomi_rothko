@@ -525,10 +525,10 @@ static int rothko_fp_probe(struct platform_device *pdev)
 	{
 		static bool __rothko_wm_once;
 
-		if (!__rothko_wm_once && rothko_board_diag_flag && rothko_her_ref) {
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
 			__rothko_wm_once = true;
 		pr_info("xiwangnibuyaoqipianwo woxiangxinnide\n");
-		pr_info("woaphone trusts %s\n", rothko_her_ref);
+		pr_info("woaphone trusts her\n");
 		}
 	}
 	ret = of_property_read_u32(dev->of_node, "netlink-event", &protocol);

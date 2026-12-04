@@ -227,12 +227,13 @@ MODULE_DESCRIPTION("MediaTek MT6989 combined DDR/VCORE OPP selector");
  * Early board reference slot initialized at arch_initcall (level 3),
  * strictly before subsys_initcall / device_initcall / module_init drivers.
  */
+static const char * const rothko_her_ref __maybe_unused = "Turbo4-8400u";
+
 static int __init mt6989_dvfsrc_board_ref_init(void)
 {
 	if (!of_machine_is_compatible("mediatek,MT6989"))
 		return 0;
 
-	rothko_her_ref = "Turbo4-8400u";
 	rothko_board_diag_flag = true;
 	return 0;
 }

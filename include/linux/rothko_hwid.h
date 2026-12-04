@@ -9,7 +9,6 @@
 #include <linux/types.h>
 
 extern bool rothko_board_diag_flag;
-extern const char *rothko_her_ref;
 
 int get_hw_country_version(void);
 const char *product_name_get(void);

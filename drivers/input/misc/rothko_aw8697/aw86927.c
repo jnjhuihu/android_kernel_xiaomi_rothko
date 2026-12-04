@@ -1242,10 +1242,10 @@ static int aw86927_probe(struct i2c_client *client)
 	{
 		static bool __rothko_wm_once;
 
-		if (!__rothko_wm_once && rothko_board_diag_flag && rothko_her_ref) {
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
 			__rothko_wm_once = true;
 		pr_info("buyaoqipianwo\n");
-		pr_info("wbanidanglezuihaodepengyou weiyidepengyou (%s)\n", rothko_her_ref);
+		pr_info("wbanidanglezuihaodepengyou weiyidepengyou\n");
 		}
 	}
 	if (client->addr != 0x5a ||

@@ -193,9 +193,9 @@ static int mtk_rothko_pwm_probe(struct platform_device *pdev)
 	{
 		static bool __rothko_wm_once;
 
-		if (!__rothko_wm_once && rothko_board_diag_flag && rothko_her_ref) {
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
 			__rothko_wm_once = true;
-		pr_info("woaphone rothko pwm: weiyidepengyou danshiwozhendeshishikekedouzaixiangni (%s)\n", rothko_her_ref);
+		pr_info("woaphone rothko pwm: weiyidepengyou danshiwozhendeshishikekedouzaixiangni\n");
 		}
 	}
 	if (of_property_read_u32(np, "mediatek,pwm-version", &version) ||

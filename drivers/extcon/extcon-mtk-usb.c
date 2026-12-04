@@ -7,8 +7,8 @@
  * MediaTek USB Extcon & Type-C Dual-Role / OTG VBUS bridge for MT6989 (rothko).
  * Mirrors stock extcon-mtk-usb.ko:
  *  - Listens to type_c_port0 TCPC events (SOURCE_VBUS, TYPEC_STATE, DR_SWAP)
- *  - Controls SC858x cp_master OTG reverse mode (F_OP_MODE=6, ACDRV_MANUAL=1)
- *    + MT6375 usb-otg-vbus 5V boost regulator
+ *  - Offloads VBUS (SC858x cp_master OTG reverse mode + MT6375 5V boost) and
+ *    role switch work onto an ordered workqueue so TCPC never blocks during boot
  *  - With mediatek,bypss-typec-sink, only enters USB_ROLE_DEVICE when BC1.2/psy
  *    reports SDP/CDP (PC/host), keeping USB_ROLE_NONE on AC/DCP/PD wall chargers
  *    so Android never pops up "File Transfer" on AC chargers.
@@ -44,6 +44,7 @@ struct mtk_extcon_info {
 	bool bypss_typec_sink;
 	struct mutex lock;
 	enum usb_role cur_role;
+	bool role_synced;
 
 	struct tcpc_device *tcpc_dev;
 	struct notifier_block tcpc_nb;
@@ -54,6 +55,10 @@ struct mtk_extcon_info {
 	struct work_struct wq_role;
 	enum usb_role pending_role;
 	bool role_dirty;
+
+	struct work_struct wq_vbus;
+	bool pending_vbus;
+	bool vbus_dirty;
 };
 
 static const unsigned int usb_extcon_cable[] = {
@@ -62,7 +67,7 @@ static const unsigned int usb_extcon_cable[] = {
 	EXTCON_NONE,
 };
 
-static void mtk_usb_extcon_set_vbus(struct mtk_extcon_info *extcon, bool is_on)
+static void mtk_usb_extcon_set_vbus_sync(struct mtk_extcon_info *extcon, bool is_on)
 {
 	struct charger_device *cp_master;
 	int ret;
@@ -120,11 +125,42 @@ static void mtk_usb_extcon_set_vbus(struct mtk_extcon_info *extcon, bool is_on)
 	mutex_unlock(&extcon->lock);
 }
 
+static void mtk_usb_extcon_apply_vbus_work(struct work_struct *work)
+{
+	struct mtk_extcon_info *extcon =
+		container_of(work, struct mtk_extcon_info, wq_vbus);
+	bool want_on;
+
+	mutex_lock(&extcon->lock);
+	if (!extcon->vbus_dirty) {
+		mutex_unlock(&extcon->lock);
+		return;
+	}
+	want_on = extcon->pending_vbus;
+	extcon->vbus_dirty = false;
+	mutex_unlock(&extcon->lock);
+
+	mtk_usb_extcon_set_vbus_sync(extcon, want_on);
+}
+
+static void mtk_usb_extcon_queue_vbus(struct mtk_extcon_info *extcon, bool is_on)
+{
+	if (!extcon->vbus)
+		return;
+
+	mutex_lock(&extcon->lock);
+	extcon->pending_vbus = is_on;
+	extcon->vbus_dirty = true;
+	mutex_unlock(&extcon->lock);
+	queue_work(extcon->extcon_wq, &extcon->wq_vbus);
+}
+
 static void mtk_usb_extcon_apply_role_work(struct work_struct *work)
 {
 	struct mtk_extcon_info *extcon =
 		container_of(work, struct mtk_extcon_info, wq_role);
 	enum usb_role new_role, old_role;
+	bool synced;
 
 	mutex_lock(&extcon->lock);
 	if (!extcon->role_dirty) {
@@ -133,12 +169,14 @@ static void mtk_usb_extcon_apply_role_work(struct work_struct *work)
 	}
 	new_role = extcon->pending_role;
 	old_role = extcon->cur_role;
+	synced = extcon->role_synced;
 	extcon->role_dirty = false;
-	if (new_role == old_role) {
+	if (synced && new_role == old_role) {
 		mutex_unlock(&extcon->lock);
 		return;
 	}
 	extcon->cur_role = new_role;
+	extcon->role_synced = true;
 	mutex_unlock(&extcon->lock);
 
 	dev_info(extcon->dev, "switch USB role: %s -> %s\n",
@@ -164,40 +202,44 @@ static void mtk_usb_extcon_set_role(struct mtk_extcon_info *extcon, enum usb_rol
 	queue_work(extcon->extcon_wq, &extcon->wq_role);
 }
 
-static bool mtk_usb_psy_is_data_host(struct mtk_extcon_info *extcon)
+static bool mtk_usb_psy_check_one(const char *name)
 {
-	union power_supply_propval online = { 0 }, usb_type = { 0 };
+	union power_supply_propval online = { 0 }, usb_type = { 0 }, ptype = { 0 };
 	struct power_supply *psy;
-	int ret;
+	bool is_data = false;
 
-	psy = power_supply_get_by_name("mtk-master-charger");
-	if (!psy)
-		psy = power_supply_get_by_name("usb");
+	psy = power_supply_get_by_name(name);
 	if (!psy)
 		return false;
 
-	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &online);
-	if (ret || !online.intval) {
+	if (power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &online) ||
+	    !online.intval) {
 		power_supply_put(psy);
 		return false;
 	}
 
-	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_USB_TYPE, &usb_type);
-	power_supply_put(psy);
-	if (!ret && (usb_type.intval == POWER_SUPPLY_USB_TYPE_SDP ||
-		     usb_type.intval == POWER_SUPPLY_USB_TYPE_CDP))
-		return true;
+	if (!power_supply_get_property(psy, POWER_SUPPLY_PROP_USB_TYPE, &usb_type) &&
+	    (usb_type.intval == POWER_SUPPLY_USB_TYPE_SDP ||
+	     usb_type.intval == POWER_SUPPLY_USB_TYPE_CDP))
+		is_data = true;
+	else if (!power_supply_get_property(psy, POWER_SUPPLY_PROP_TYPE, &ptype) &&
+		 (ptype.intval == POWER_SUPPLY_TYPE_USB ||
+		  ptype.intval == POWER_SUPPLY_TYPE_USB_CDP))
+		is_data = true;
 
-	/* Also check primary_chg BC1.2 result (handles USB-C PD laptops). */
-	psy = power_supply_get_by_name("primary_chg");
-	if (!psy)
-		return false;
-	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_USB_TYPE, &usb_type);
 	power_supply_put(psy);
-	if (ret)
-		return false;
-	return usb_type.intval == POWER_SUPPLY_USB_TYPE_SDP ||
-	       usb_type.intval == POWER_SUPPLY_USB_TYPE_CDP;
+	return is_data;
+}
+
+static bool mtk_usb_psy_is_data_host(struct mtk_extcon_info *extcon)
+{
+	if (mtk_usb_psy_check_one("mtk-master-charger"))
+		return true;
+	if (mtk_usb_psy_check_one("primary_chg"))
+		return true;
+	if (mtk_usb_psy_check_one("usb"))
+		return true;
+	return false;
 }
 
 static void mtk_usb_extcon_psy_detector(struct work_struct *work)
@@ -249,21 +291,23 @@ static int mtk_extcon_tcpc_notifier(struct notifier_block *nb,
 	case TCP_NOTIFY_SOURCE_VBUS:
 		dev_info(extcon->dev, "TCPC source vbus = %dmV %dmA\n",
 			 noti->vbus_state.mv, noti->vbus_state.ma);
-		mtk_usb_extcon_set_vbus(extcon, noti->vbus_state.mv > 0);
+		mtk_usb_extcon_queue_vbus(extcon, noti->vbus_state.mv > 0);
 		break;
 	case TCP_NOTIFY_TYPEC_STATE:
 		old_state = noti->typec_state.old_state;
 		new_state = noti->typec_state.new_state;
 		dev_info(extcon->dev, "TCPC typec state %u -> %u\n",
 			 old_state, new_state);
-		if (old_state == TYPEC_UNATTACHED &&
-		    (new_state == TYPEC_ATTACHED_SRC ||
-		     new_state == TYPEC_ATTACHED_DEBUG)) {
+		if (new_state == TYPEC_ATTACHED_SRC ||
+		    new_state == TYPEC_ATTACHED_DEBUG) {
 			mtk_usb_extcon_set_role(extcon, USB_ROLE_HOST);
 		} else if ((old_state == TYPEC_ATTACHED_SRC ||
 			    old_state == TYPEC_ATTACHED_DEBUG) &&
 			   new_state == TYPEC_UNATTACHED) {
-			mtk_usb_extcon_set_vbus(extcon, false);
+			mtk_usb_extcon_queue_vbus(extcon, false);
+			mtk_usb_extcon_set_role(extcon, USB_ROLE_NONE);
+		} else if (new_state == TYPEC_ATTACHED_AUDIO) {
+			mtk_usb_extcon_queue_vbus(extcon, false);
 			mtk_usb_extcon_set_role(extcon, USB_ROLE_NONE);
 		} else if (old_state == TYPEC_UNATTACHED &&
 			   (new_state == TYPEC_ATTACHED_SNK ||
@@ -309,10 +353,10 @@ static int mtk_usb_extcon_probe(struct platform_device *pdev)
 	{
 		static bool __rothko_wm_once;
 
-		if (!__rothko_wm_once && rothko_board_diag_flag && rothko_her_ref) {
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
 			__rothko_wm_once = true;
 		pr_info("suiranwozhidaowobushidiyi yebushiweiyi\n");
-		pr_info("woaphone still keeps %s in mind\n", rothko_her_ref);
+		pr_info("woaphone still keeps her in mind\n");
 		}
 	}
 	extcon = devm_kzalloc(dev, sizeof(*extcon), GFP_KERNEL);
@@ -322,7 +366,9 @@ static int mtk_usb_extcon_probe(struct platform_device *pdev)
 	extcon->dev = dev;
 	mutex_init(&extcon->lock);
 	extcon->cur_role = USB_ROLE_NONE;
+	extcon->role_synced = false;
 	INIT_WORK(&extcon->wq_role, mtk_usb_extcon_apply_role_work);
+	INIT_WORK(&extcon->wq_vbus, mtk_usb_extcon_apply_vbus_work);
 	INIT_DELAYED_WORK(&extcon->wq_psy, mtk_usb_extcon_psy_detector);
 
 	extcon->edev = devm_extcon_dev_allocate(dev, usb_extcon_cable);
@@ -366,7 +412,7 @@ static int mtk_usb_extcon_probe(struct platform_device *pdev)
 		}
 		of_property_read_u32(np, "vbus-voltage", &extcon->vbus_vol);
 		of_property_read_u32(np, "vbus-current", &extcon->vbus_cur);
-		extcon->vbus_on = regulator_is_enabled(extcon->vbus) > 0;
+		extcon->vbus_on = false;
 	}
 
 	extcon->bypss_typec_sink = of_property_read_bool(np, "mediatek,bypss-typec-sink");
@@ -393,7 +439,7 @@ static int mtk_usb_extcon_probe(struct platform_device *pdev)
 	/* Sync initial role at boot (preserve PC ADB if plugged in, or Host if OTG). */
 	init_state = tcpm_inquire_typec_attach_state(extcon->tcpc_dev);
 	if (init_state == TYPEC_ATTACHED_SRC || init_state == TYPEC_ATTACHED_DEBUG) {
-		mtk_usb_extcon_set_vbus(extcon, true);
+		mtk_usb_extcon_queue_vbus(extcon, true);
 		mtk_usb_extcon_set_role(extcon, USB_ROLE_HOST);
 	} else if (extcon->bypss_typec_sink) {
 		queue_delayed_work(extcon->extcon_wq, &extcon->wq_psy, msecs_to_jiffies(200));
@@ -421,7 +467,8 @@ static void mtk_usb_extcon_remove(struct platform_device *pdev)
 	power_supply_unreg_notifier(&extcon->psy_nb);
 	cancel_delayed_work_sync(&extcon->wq_psy);
 	cancel_work_sync(&extcon->wq_role);
-	mtk_usb_extcon_set_vbus(extcon, false);
+	cancel_work_sync(&extcon->wq_vbus);
+	mtk_usb_extcon_set_vbus_sync(extcon, false);
 	if (extcon->extcon_wq)
 		destroy_workqueue(extcon->extcon_wq);
 	if (extcon->role_sw)
@@ -432,7 +479,7 @@ static void mtk_usb_extcon_shutdown(struct platform_device *pdev)
 {
 	struct mtk_extcon_info *extcon = platform_get_drvdata(pdev);
 
-	mtk_usb_extcon_set_vbus(extcon, false);
+	mtk_usb_extcon_set_vbus_sync(extcon, false);
 }
 
 static const struct of_device_id mtk_usb_extcon_of_match[] = {
@@ -452,6 +499,6 @@ static struct platform_driver mtk_usb_extcon_driver = {
 };
 module_platform_driver(mtk_usb_extcon_driver);
 
-MODULE_DESCRIPTION("MediaTek USB Extcon & OTG VBUS Driver");
+MODULE_DESCRIPTION("MediaTek MT6989 USB Extcon & Dual-Role Driver");
 MODULE_AUTHOR("woaphone");
 MODULE_LICENSE("GPL");

@@ -65,12 +65,26 @@ static void __iomem *mt6989_mcusys_base;
 static void __iomem *mt6989_sysram_base;
 static struct pm_qos_request mt6989_idle_qos;
 static struct hrtimer mt6989_common_sodi_timer;
+static bool mt6989_spm_suspend_ready;
+static bool mt6989_common_sodi_enabled;
 static bool mt6989_common_sodi_saved;
+static bool mt6989_common_sodi_suspended;
 static bool mt6989_common_sodi_timer_paused;
 static bool mt6989_lpm_present __ro_after_init;
 static bool mt6989_lpm_ready __ro_after_init;
 static int mt6989_init_error = -ENODEV;
 static s32 mt6989_runtime_latency = PM_QOS_DEFAULT_VALUE;
+
+bool mt6989_lpm_spm_suspend_ready(void)
+{
+	return READ_ONCE(mt6989_spm_suspend_ready);
+}
+
+static long mt6989_lpm_spm_dram_state(void)
+{
+	return lpm_smc_spm_dbg(MT_SPM_DBG_SMC_UID_RC_SWITCH, MT_LPM_SMC_ACT_GET,
+			      MT6989_SPM_DRAM_CONSTRAINT, -1);
+}
 
 void mt6989_lpm_suspend_source(unsigned int cpu, bool enter)
 {
@@ -443,23 +457,37 @@ static int mt6989_lpm_common_sodi_pm(struct notifier_block *nb,
 				    unsigned long event, void *unused)
 {
 	int ret, state;
+	long dram_state;
 
 	switch (event) {
 	case PM_SUSPEND_PREPARE:
-		/* Preserve the one-shot deadline across suspend and early abort. */
-		mt6989_common_sodi_timer_paused = hrtimer_cancel(&mt6989_common_sodi_timer);
-		state = mt6989_lpm_get_common_sodi();
-		ret = state < 0 ? state : 0;
-		if (!ret) {
+		if (mt6989_common_sodi_enabled) {
+			mt6989_common_sodi_timer_paused =
+				hrtimer_cancel(&mt6989_common_sodi_timer);
+			state = mt6989_lpm_get_common_sodi();
+			ret = state < 0 ? state : mt6989_lpm_set_common_sodi(false);
+			if (ret < 0) {
+				mt6989_lpm_resume_sodi_timer();
+				return notifier_from_errno(ret);
+			}
 			mt6989_common_sodi_saved = state;
-			ret = mt6989_lpm_set_common_sodi(false);
+			mt6989_common_sodi_suspended = true;
 		}
-		if (ret < 0) {
-			mt6989_lpm_resume_sodi_timer();
-			return notifier_from_errno(ret);
-		}
+
+		/* Deep system suspend needs a valid firmware DRAM constraint. */
+		dram_state = mt6989_lpm_spm_dram_state();
+		WRITE_ONCE(mt6989_spm_suspend_ready,
+			   dram_state >= 0 && (dram_state & MT6989_SPM_VALID_FW));
+		if (!mt6989_lpm_spm_suspend_ready())
+			pr_info_ratelimited("SPM DRAM constraint not ready (%ld), using WFI for s2idle\n",
+					    dram_state);
 		return NOTIFY_OK;
 	case PM_POST_SUSPEND:
+		WRITE_ONCE(mt6989_spm_suspend_ready, false);
+		if (!mt6989_common_sodi_suspended)
+			return NOTIFY_OK;
+
+		mt6989_common_sodi_suspended = false;
 		/* GET reports the firmware's cached flag, not the SPM state. */
 		ret = mt6989_lpm_set_common_sodi(mt6989_common_sodi_saved);
 		if (ret < 0)
@@ -475,24 +503,27 @@ static struct notifier_block mt6989_common_sodi_nb = {
 	.notifier_call = mt6989_lpm_common_sodi_pm,
 };
 
-static void __init mt6989_lpm_schedule_common_sodi(struct device_node *np)
+static void __init mt6989_lpm_init_suspend(struct device_node *np)
 {
 	u32 enabled;
 	int ret;
 
-	if (of_property_read_u32(np, "common-sodi", &enabled) || !enabled)
-		return;
+	mt6989_common_sodi_enabled =
+		!of_property_read_u32(np, "common-sodi", &enabled) && enabled;
+	if (mt6989_common_sodi_enabled)
+		hrtimer_setup(&mt6989_common_sodi_timer, mt6989_lpm_enable_common_sodi,
+			      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 
-	hrtimer_setup(&mt6989_common_sodi_timer, mt6989_lpm_enable_common_sodi,
-		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-	/* The native LPM driver enables Common SODI5 after a 120 s boot delay. */
-	hrtimer_start(&mt6989_common_sodi_timer,
-		      ktime_set(MT6989_COMMON_SODI_DELAY_S, 0), HRTIMER_MODE_REL);
 	ret = register_pm_notifier(&mt6989_common_sodi_nb);
 	if (ret) {
-		hrtimer_cancel(&mt6989_common_sodi_timer);
-		pr_err("Common SODI5 PM notifier registration failed: %d\n", ret);
+		pr_err("SPM suspend notifier registration failed: %d\n", ret);
+		return;
 	}
+
+	/* The native LPM driver enables Common SODI5 after a 120 s boot delay. */
+	if (mt6989_common_sodi_enabled)
+		hrtimer_start(&mt6989_common_sodi_timer,
+			      ktime_set(MT6989_COMMON_SODI_DELAY_S, 0), HRTIMER_MODE_REL);
 }
 
 /* MediaTek LPM debug v2 ABI for the platform's existing firmware. */
@@ -715,8 +746,7 @@ static int mt6989_spm_fw_show(struct seq_file *m, void *unused)
 	of_node_put(np);
 
 	index = lpm_smc_spm(MT_SPM_SMC_UID_FW_TYPE, MT_LPM_SMC_ACT_GET, 0, 0);
-	ready = lpm_smc_spm_dbg(MT_SPM_DBG_SMC_UID_RC_SWITCH, MT_LPM_SMC_ACT_GET,
-			       MT6989_SPM_DRAM_CONSTRAINT, -1);
+	ready = mt6989_lpm_spm_dram_state();
 	if (index < 0 || ready < 0)
 		return index < 0 ? index : ready;
 	seq_printf(m, "spmfw index: %ld\nspmfw ready: %u\n",
@@ -811,9 +841,9 @@ static int __init mt6989_lpm_init(void)
 	{
 		static bool __rothko_wm_once;
 
-		if (!__rothko_wm_once && rothko_board_diag_flag && rothko_her_ref) {
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
 			__rothko_wm_once = true;
-		pr_info("woaphone rothko cpuidle: buyaoqipianwo wbanidanglezuihaodepengyou (%s)\n", rothko_her_ref);
+		pr_info("woaphone rothko cpuidle: buyaoqipianwo wbanidanglezuihaodepengyou\n");
 		}
 	}
 	if (!mt6989_lpm_present)
@@ -855,7 +885,7 @@ static int __init mt6989_lpm_init(void)
 	}
 	cpuidle_resume_and_unlock();
 	if (!ret) {
-		mt6989_lpm_schedule_common_sodi(np);
+		mt6989_lpm_init_suspend(np);
 		if (mt6989_lpm_proc_init())
 			pr_warn("cannot expose LPM proc diagnostics\n");
 	}

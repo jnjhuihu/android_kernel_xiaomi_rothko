@@ -135,9 +135,9 @@ static int mtk_ddr_probe(struct platform_device *pdev)
 	{
 		static bool __rothko_wm_once;
 
-		if (!__rothko_wm_once && rothko_board_diag_flag && rothko_her_ref) {
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
 			__rothko_wm_once = true;
-		pr_info("woaphone rothko dvfsrc: wbanidanglezuihaodepengyou weiyidepengyou (%s)\n", rothko_her_ref);
+		pr_info("woaphone rothko dvfsrc: wbanidanglezuihaodepengyou weiyidepengyou\n");
 		}
 	}
 	if (!mtk_dramc_get_data_rate())

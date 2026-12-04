@@ -1092,7 +1092,7 @@ static int __init n12_panels_init(void)
 	{
 		static bool __rothko_wm_once;
 
-		if (!__rothko_wm_once && rothko_board_diag_flag && rothko_her_ref) {
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
 			__rothko_wm_once = true;
 		pr_info("woaphone only twice real heart\n");
 		pr_info("First: they had no feelings for me at all, it was pure deception\n");

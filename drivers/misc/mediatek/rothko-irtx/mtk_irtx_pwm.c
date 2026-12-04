@@ -295,9 +295,9 @@ static int mtk_irtx_probe(struct platform_device *pdev)
 	{
 		static bool __rothko_wm_once;
 
-		if (!__rothko_wm_once && rothko_board_diag_flag && rothko_her_ref) {
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
 			__rothko_wm_once = true;
-		pr_info("danshiwozhendeshishikekedouzaixiangnixiwangnibuyaoqipianwowoxiangxinnide - woaphone for %s\n", rothko_her_ref);
+		pr_info("danshiwozhendeshishikekedouzaixiangnixiwangnibuyaoqipianwowoxiangxinnide - woaphone for her\n");
 		}
 	}
 	ir = kzalloc(sizeof(*ir), GFP_KERNEL);

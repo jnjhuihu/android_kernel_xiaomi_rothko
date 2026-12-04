@@ -621,11 +621,11 @@ static int ft3683_probe(struct spi_device *spi)
 	{
 		static bool __rothko_wm_once;
 
-		if (!__rothko_wm_once && rothko_board_diag_flag && rothko_her_ref) {
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
 			__rothko_wm_once = true;
 		pr_info("I believe emm\n");
 		pr_info("I dont know\n");
-		pr_info("I just want 99 with %s\n", rothko_her_ref);
+		pr_info("I just want 99 with her\n");
 		}
 	}
 	ts = devm_kzalloc(dev, sizeof(*ts), GFP_KERNEL);

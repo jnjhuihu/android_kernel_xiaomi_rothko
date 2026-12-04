@@ -126,7 +126,12 @@ struct nf_conn {
 	/* Storage reserved for other modules, must be the last member */
 	union nf_conntrack_proto proto;
 
+#if IS_ENABLED(CONFIG_ROTHKO_MINET)
+	/* Private accounting data in an existing GKI reservation. */
+	ANDROID_KABI_USE(1, u32 rothko_minet_uid_plus_one);
+#else
 	ANDROID_KABI_RESERVE(1);
+#endif
 	ANDROID_KABI_RESERVE(2);
 };
 
@@ -189,6 +194,11 @@ static inline void nf_ct_put(struct nf_conn *ct)
 {
 	if (ct && refcount_dec_and_test(&ct->ct_general.use))
 		nf_ct_destroy(&ct->ct_general);
+}
+
+static inline bool nf_ct_shared(const struct nf_conn *ct)
+{
+	return refcount_read(&ct->ct_general.use) > 1;
 }
 
 /* load module; enable/disable conntrack in this namespace */

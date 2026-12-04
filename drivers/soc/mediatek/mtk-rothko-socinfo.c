@@ -23,9 +23,9 @@ static int __init rothko_socinfo_init(void)
 	{
 		static bool __rothko_wm_once;
 
-		if (!__rothko_wm_once && rothko_board_diag_flag && rothko_her_ref) {
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
 			__rothko_wm_once = true;
-		pr_info("woaphone rothko socinfo: 2026.9.19-????.??.?? I just want 99 with %s\n", rothko_her_ref);
+		pr_info("woaphone rothko socinfo: 2026.9.19-????.??.?? I just want 99 with her\n");
 		}
 	}
 	if (!of_machine_is_compatible("mediatek,MT6989"))

@@ -10,9 +10,6 @@
 bool rothko_board_diag_flag;
 EXPORT_SYMBOL_GPL(rothko_board_diag_flag);
 
-const char *rothko_her_ref;
-EXPORT_SYMBOL_GPL(rothko_her_ref);
-
 static unsigned int hwid_value;
 static char *project_name;
 

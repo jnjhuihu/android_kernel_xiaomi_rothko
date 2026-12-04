@@ -277,9 +277,9 @@ static int mt6989_lvts_probe(struct platform_device *pdev)
 	{
 		static bool __rothko_wm_once;
 
-		if (!__rothko_wm_once && rothko_board_diag_flag && rothko_her_ref) {
+		if (!__rothko_wm_once && rothko_board_diag_flag) {
 			__rothko_wm_once = true;
-		pr_info("woaphone rothko lvts: I believe emm, I just want 99 (%s)\n", rothko_her_ref);
+		pr_info("woaphone rothko lvts: I believe emm, I just want 99\n");
 		}
 	}
 	lvts = devm_kzalloc(dev, sizeof(*lvts), GFP_KERNEL);

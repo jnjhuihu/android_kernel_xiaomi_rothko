@@ -42,7 +42,9 @@
  * https://www.ti.com/product/bq78z100
  */
 
+#include <linux/delay.h>
 #include <linux/device.h>
+#include <linux/devm-helpers.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/param.h>
@@ -330,7 +332,7 @@ static u8
 		[BQ27XXX_REG_FLAGS] = 0x0a,
 		[BQ27XXX_REG_TTE] = 0x16,
 		[BQ27XXX_REG_TTF] = INVALID_REG_ADDR,
-		[BQ27XXX_REG_TTES] = 0x1c,
+		[BQ27XXX_REG_TTES] = 0x1a,
 		[BQ27XXX_REG_TTECP] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_NAC] = 0x0c,
 		[BQ27XXX_REG_RC] = 0x10,
@@ -495,7 +497,7 @@ static u8
 		[BQ27XXX_REG_RC] = 0x10,
 		[BQ27XXX_REG_FCC] = 0x12,
 		[BQ27XXX_REG_CYCT] = 0x2a,
-		[BQ27XXX_REG_AE] = 0x22,
+		[BQ27XXX_REG_AE] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_SOC] = 0x2c,
 		[BQ27XXX_REG_DCAP] = 0x3c,
 		[BQ27XXX_REG_AP] = 0x22,
@@ -516,7 +518,7 @@ static u8
 		[BQ27XXX_REG_RC] = 0x10,
 		[BQ27XXX_REG_FCC] = 0x12,
 		[BQ27XXX_REG_CYCT] = 0x2a,
-		[BQ27XXX_REG_AE] = 0x22,
+		[BQ27XXX_REG_AE] = INVALID_REG_ADDR,
 		[BQ27XXX_REG_SOC] = 0x2c,
 		[BQ27XXX_REG_DCAP] = 0x3c,
 		[BQ27XXX_REG_AP] = 0x22,
@@ -2240,6 +2242,130 @@ static void bq27xxx_external_power_changed(struct power_supply *psy)
 	mod_delayed_work(system_percpu_wq, &di->work, HZ / 2);
 }
 
+/*
+ * The legacy bq28z610 DT binding also covers the original NFG1000A gauge.
+ * Xiaomi's driver exposes these attributes on the external meter, not on
+ * the MT6375 charger or Android's main battery power supply.
+ */
+#define ROTHKO_FG_MAC		0x3e
+#define ROTHKO_FG_CHECKSUM	0x60
+#define ROTHKO_FG_LENGTH	0x61
+#define ROTHKO_FG_SOH		0x007b
+#define ROTHKO_FG_FAST_ENABLE	0x003e
+#define ROTHKO_FG_FAST_DISABLE	0x003f
+#define ROTHKO_FG_RESISTANCE_UOHM	100000
+
+static ssize_t resistance_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	/* Stock bq28z610.ko exposes the pack model's fixed compensation value. */
+	return sysfs_emit(buf, "%u\n", ROTHKO_FG_RESISTANCE_UOHM);
+}
+static DEVICE_ATTR_RO(resistance);
+
+static int rothko_fg_read_soh(struct bq27xxx_device_info *di)
+{
+	u8 block[ROTHKO_FG_LENGTH - ROTHKO_FG_MAC + 1];
+	u8 sum = 0;
+	int ret, i, length;
+
+	ret = di->bus.write(di, ROTHKO_FG_MAC, ROTHKO_FG_SOH & 0xff, true);
+	if (ret)
+		return ret;
+	ret = di->bus.write(di, ROTHKO_FG_MAC + 1, ROTHKO_FG_SOH >> 8, true);
+	if (ret)
+		return ret;
+
+	usleep_range(4000, 5000);
+	for (i = 0; i < ARRAY_SIZE(block); i++) {
+		ret = di->bus.read(di, ROTHKO_FG_MAC + i, true);
+		if (ret < 0)
+			return ret;
+		block[i] = ret;
+	}
+
+	length = block[ROTHKO_FG_LENGTH - ROTHKO_FG_MAC];
+	if (length < 5 || length > ARRAY_SIZE(block) ||
+	    block[0] != (ROTHKO_FG_SOH & 0xff) ||
+	    block[1] != ROTHKO_FG_SOH >> 8)
+		return -EBADMSG;
+	for (i = 0; i < length - 2; i++)
+		sum += block[i];
+	if ((u8)(0xff - sum) != block[ROTHKO_FG_CHECKSUM - ROTHKO_FG_MAC] ||
+	    block[2] > 100)
+		return -EBADMSG;
+
+	return block[2];
+}
+
+static ssize_t soh_new_show(struct device *dev,
+			    struct device_attribute *attr, char *buf)
+{
+	struct bq27xxx_device_info *di = power_supply_get_drvdata(to_power_supply(dev));
+	int soh;
+
+	mutex_lock(&di->lock);
+	soh = di->removed ? -ENODEV : rothko_fg_read_soh(di);
+	mutex_unlock(&di->lock);
+	return soh < 0 ? soh : sysfs_emit(buf, "%d\n", soh);
+}
+static DEVICE_ATTR_RO(soh_new);
+
+static ssize_t fastcharge_mode_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct bq27xxx_device_info *di = power_supply_get_drvdata(to_power_supply(dev));
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(di->rothko_fastcharge));
+}
+
+static ssize_t fastcharge_mode_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	struct bq27xxx_device_info *di = power_supply_get_drvdata(to_power_supply(dev));
+	u8 command[4] = {};
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+	command[0] = enable ? ROTHKO_FG_FAST_ENABLE : ROTHKO_FG_FAST_DISABLE;
+	command[2] = enable;
+
+	mutex_lock(&di->lock);
+	if (di->removed) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (enable == di->rothko_fastcharge)
+		goto out;
+
+	ret = di->bus.write_bulk(di, ROTHKO_FG_MAC, command, sizeof(command));
+	if (ret)
+		goto out;
+	ret = di->bus.write(di, ROTHKO_FG_CHECKSUM,
+			    0xff - command[0] - command[2], true);
+	if (ret)
+		goto out;
+	ret = di->bus.write(di, ROTHKO_FG_LENGTH, sizeof(command) + 2, true);
+	if (!ret)
+		WRITE_ONCE(di->rothko_fastcharge, enable);
+out:
+	mutex_unlock(&di->lock);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(fastcharge_mode);
+
+static struct attribute *rothko_bms_attrs[] = {
+	&dev_attr_resistance.attr,
+	&dev_attr_soh_new.attr,
+	&dev_attr_fastcharge_mode.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(rothko_bms);
+
 int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
 {
 	static char *bms_supplied_to[] = { "battery" };
@@ -2251,7 +2377,6 @@ int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
 	};
 	int ret;
 
-	INIT_DELAYED_WORK(&di->work, bq27xxx_battery_poll);
 	ret = devm_mutex_init(di->dev, &di->lock);
 	if (ret)
 		return ret;
@@ -2274,11 +2399,19 @@ int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
 		psy_cfg.num_supplicants = ARRAY_SIZE(bms_supplied_to);
 		/* Stock Xiaomi HyperOS expects negative current when charging. */
 		di->invert_current = true;
+		if (di->bus.write && di->bus.write_bulk)
+			psy_cfg.attr_grp = rothko_bms_groups;
 	}
 	psy_desc->properties = bq27xxx_chip_data[di->chip].props;
 	psy_desc->num_properties = bq27xxx_chip_data[di->chip].props_size;
 	psy_desc->get_property = bq27xxx_battery_get_property;
 	psy_desc->external_power_changed = bq27xxx_external_power_changed;
+
+	/* Cancel the poll work after the power_supply is unregistered. */
+	ret = devm_delayed_work_autocancel(di->dev, &di->work,
+					   bq27xxx_battery_poll);
+	if (ret)
+		return ret;
 
 	di->bat = devm_power_supply_register(di->dev, psy_desc, &psy_cfg);
 	if (IS_ERR(di->bat))
@@ -2306,8 +2439,6 @@ void bq27xxx_battery_teardown(struct bq27xxx_device_info *di)
 	mutex_lock(&di->lock);
 	di->removed = true;
 	mutex_unlock(&di->lock);
-
-	cancel_delayed_work_sync(&di->work);
 }
 EXPORT_SYMBOL_GPL(bq27xxx_battery_teardown);
 
@@ -2316,7 +2447,7 @@ static int bq27xxx_battery_suspend(struct device *dev)
 {
 	struct bq27xxx_device_info *di = dev_get_drvdata(dev);
 
-	cancel_delayed_work(&di->work);
+	cancel_delayed_work_sync(&di->work);
 	return 0;
 }
 

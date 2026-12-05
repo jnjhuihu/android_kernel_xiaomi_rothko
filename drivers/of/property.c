@@ -1625,6 +1625,15 @@ static int of_link_property(struct device_node *con_np, const char *prop_name)
 
 			matched = true;
 			i++;
+			/* Rothko's NoGZ ImgSys only uses the normal GCE queues. */
+			if (IS_ENABLED(CONFIG_ROTHKO_NOGZ_HCRX_TEST) &&
+			    of_device_is_compatible(con_np, "mediatek,imgsys-isp7sp-mt6989") &&
+			    of_node_name_eq(phandle, "gce-mbox-m-sec") &&
+			    of_device_is_compatible(phandle, "mediatek,mailbox-gce-sec") &&
+			    (!strcmp(prop_name, "mboxes") || !strcmp(prop_name, "imgsys-supply"))) {
+				of_node_put(phandle);
+				continue;
+			}
 			of_link_to_phandle(con_dev_np, phandle, s->fwlink_flags);
 			of_node_put(phandle);
 		}

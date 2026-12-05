@@ -129,15 +129,17 @@ void imgsys_cmdq_init_plat7sp(struct mtk_imgsys_dev *imgsys_dev, const int nr_im
 			imgsys_clt[idx] = cmdq_mbox_create(dev, idx);
 			pr_info("%s: cmdq_mbox_create(%d, 0x%lx)\n", __func__, idx, (unsigned long)imgsys_clt[idx]);
 		}
-		#if IMGSYS_SECURE_ENABLE
-		/* request for imgsys secure gce thread */
-		for (idx = IMGSYS_NOR_THD + IMGSYS_PWR_THD; idx < (IMGSYS_NOR_THD + IMGSYS_PWR_THD + IMGSYS_SEC_THD); idx++) {
-			imgsys_sec_clt[idx-IMGSYS_NOR_THD - IMGSYS_PWR_THD] = cmdq_mbox_create(dev, idx);
-			pr_info(
-				"%s: cmdq_mbox_create sec_thd(%d, 0x%lx)\n",
-				__func__, idx, (unsigned long)imgsys_sec_clt[idx-IMGSYS_NOR_THD - IMGSYS_PWR_THD]);
+#if IMGSYS_SECURE_ENABLE
+		if (!IS_ENABLED(CONFIG_ROTHKO_NOGZ_HCRX_TEST)) {
+			for (idx = 0; idx < IMGSYS_SEC_THD; idx++) {
+				u32 channel = IMGSYS_NOR_THD + IMGSYS_PWR_THD + idx;
+
+				imgsys_sec_clt[idx] = cmdq_mbox_create(dev, channel);
+				pr_info("%s: cmdq_mbox_create sec_thd(%u, %p)\n",
+					__func__, channel, imgsys_sec_clt[idx]);
+			}
 		}
-		#endif
+#endif
 		/* parse hardware event */
 		for (idx = 0; idx < IMGSYS_CMDQ_EVENT_MAX; idx++) {
 			of_property_read_u16(dev->of_node,
@@ -383,6 +385,25 @@ static void imgsys_cmdq_cmd_dump_plat7sp(struct swfrm_info_t *frm_info, u32 frm_
 	}
 }
 
+static int imgsys_cmdq_check_event_plat7sp(u32 event)
+{
+	u32 token;
+
+	if (event >= ARRAY_SIZE(imgsys_event))
+		return -EINVAL;
+	if (!IS_ENABLED(CONFIG_ROTHKO_NOGZ_HCRX_TEST))
+		return 0;
+
+	/* Reject the secure event IDs as well as aliases of their HW tokens. */
+	for (token = IMGSYS_CMDQ_SYNC_TOKEN_TZMP_ISP_WAIT;
+	     token <= IMGSYS_CMDQ_SYNC_TOKEN_TZMP_ADL_SET; token++) {
+		if (event == token ||
+		    imgsys_event[event].event == imgsys_event[token].event)
+			return -EOPNOTSUPP;
+	}
+	return 0;
+}
+
 static void imgsys_cmdq_fence_done_plat7sp(struct dma_fence *fence, struct dma_fence_cb *cb)
 {
 
@@ -392,6 +413,10 @@ static void imgsys_cmdq_fence_done_plat7sp(struct dma_fence *fence, struct dma_f
 	imgsys_fence = container_of(cb, struct mtk_imgsys_fence, cb);
 	thd_idx = imgsys_fence->thd_idx;
 	event_id = imgsys_fence->event_id;
+	if (imgsys_cmdq_check_event_plat7sp(event_id)) {
+		pr_err_ratelimited("imgsys: blocked invalid or secure fence event %u\n", event_id);
+		return;
+	}
 
 	if (is_stream_off == 1) {
 		pr_info("%s: [ERROR] pipe had been turned off(%d)! with fence:0x%lx,fencefd:%d,gthrd:%d,event:%d\n",
@@ -1675,6 +1700,19 @@ int imgsys_cmdq_sendtask_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 	u32 log_sz = 0;
 	u32 cb_param_cnt = 0;
 
+	/* NoGZ has no secure GCE backend. Reject protected work before queuing. */
+	frm_num = READ_ONCE(frm_info->total_frmnum);
+	if (IS_ENABLED(CONFIG_ROTHKO_NOGZ_HCRX_TEST)) {
+		if (READ_ONCE(frm_info->is_secReq))
+			return -EOPNOTSUPP;
+		if (frm_num > ARRAY_SIZE(frm_info->user_info))
+			return -EINVAL;
+		for (frm_idx = 0; frm_idx < frm_num; frm_idx++) {
+			if (READ_ONCE(frm_info->user_info[frm_idx].is_secFrm))
+				return -EOPNOTSUPP;
+		}
+	}
+
 	/* PMQOS API */
 	tsDvfsQosStart = ktime_get_boottime_ns()/1000;
 	IMGSYS_CMDQ_SYSTRACE_BEGIN("%s_%s|Imgsys MWFrame:#%d MWReq:#%d ReqFd:%d Own:%llx",
@@ -1691,7 +1729,8 @@ int imgsys_cmdq_sendtask_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 	tsDvfsQosEnd = ktime_get_boottime_ns()/1000;
 
 	/* is_stream_off = 0; */
-	frm_num = frm_info->total_frmnum;
+	if (!IS_ENABLED(CONFIG_ROTHKO_NOGZ_HCRX_TEST))
+		frm_num = frm_info->total_frmnum;
 	frm_info->cb_frmcnt = 0;
 	frm_info->total_taskcnt = 0;
 	cmd_ofst = sizeof(struct GCERecoder);
@@ -2084,15 +2123,17 @@ sendtask_done:
 
 int imgsys_cmdq_parser_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 					struct swfrm_info_t *frm_info, struct cmdq_pkt *pkt,
-					struct Command *cmd, u32 hw_comb,
+					struct Command *commands, u32 hw_comb,
 					dma_addr_t dma_pa, uint32_t *num, u32 thd_idx,
 					u64 (*imgsys_get_iova)(struct dma_buf *dma_buf, s32 ionFd,
 						struct mtk_imgsys_dev *imgsys_dev,
 						struct mtk_imgsys_dev_buffer *dev_buf),
 					int (*is_singledev_mode)(struct mtk_imgsys_request *req))
 {
+	struct Command snapshot, *cmd = commands;
 	bool stop = 0;
 	int count = 0;
+	int ret;
 	int req_fd = 0, req_no = 0, frm_no = 0;
 	u32 event = 0;
 #ifdef MTK_IOVA_SINK2KERNEL
@@ -2116,6 +2157,19 @@ int imgsys_cmdq_parser_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
     }
 
 	do {
+		cmd = &commands[count];
+		if (IS_ENABLED(CONFIG_ROTHKO_NOGZ_HCRX_TEST)) {
+			/* Check and consume the same command from the shared HCP buffer. */
+			memcpy(&snapshot, cmd, sizeof(snapshot));
+			barrier_data(&snapshot);
+			cmd = &snapshot;
+		}
+		if (cmd->opcode == IMGSYS_CMD_WAIT || cmd->opcode == IMGSYS_CMD_UPDATE ||
+		    cmd->opcode == IMGSYS_CMD_ACQUIRE) {
+			ret = imgsys_cmdq_check_event_plat7sp(cmd->u.event);
+			if (ret)
+				return ret;
+		}
 		switch (cmd->opcode) {
 		case IMGSYS_CMD_READ:
             if (imgsys_cmdq_dbg_enable_plat7sp()) {
@@ -2434,7 +2488,6 @@ int imgsys_cmdq_parser_plat7sp(struct mtk_imgsys_dev *imgsys_dev,
 			pr_info("%s: [ERROR]Not Support Cmd(%d)!\n", __func__, cmd->opcode);
 			return -1;
 		}
-		cmd++;
 		count++;
 	} while (stop == 0);
 

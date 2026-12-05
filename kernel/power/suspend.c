@@ -25,6 +25,7 @@
 #include <linux/export.h>
 #include <linux/suspend.h>
 #include <linux/rothko_pstore.h>
+#include <linux/soc/mediatek/mtk_sip_svc.h>
 #include <linux/syscore_ops.h>
 #include <linux/swait.h>
 #include <linux/ftrace.h>
@@ -820,6 +821,15 @@ static int enter_state(suspend_state_t state)
 		return -EBUSY;
 
 	if (state == PM_SUSPEND_TO_IDLE) {
+		/*
+		 * The MT6989 firmware owns the SPM DRAM constraint. Entering
+		 * s2idle without it leaves the power-down sequence incomplete
+		 * and the board powers off. Keep the system awake instead.
+		 */
+		if (!mt6989_lpm_s2idle_allowed()) {
+			pr_info_ratelimited("SPM s2idle gate not ready, staying awake");
+			return -EBUSY;
+		}
 		WRITE_ONCE(s2idle_attempt, s2idle_attempt + 1);
 		WRITE_ONCE(s2idle_recording, true);
 		s2idle_begin();

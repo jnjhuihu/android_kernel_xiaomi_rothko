@@ -348,6 +348,7 @@ int hf_manager_create(struct hf_device *device)
 			}
 			sched_setscheduler_nocheck(manager->kworker->task,
 				SCHED_FIFO, &param);
+			wake_up_process(manager->kworker->task);
 		}
 	}
 
@@ -1762,6 +1763,12 @@ static int __init hf_manager_init(void)
 		goto err_device;
 	}
 	sched_setscheduler_nocheck(hfcore.kworker->task, SCHED_FIFO, &param);
+	/*
+	 * kthread_create_worker() leaves the task parked in TASK_UNINTERRUPTIBLE
+	 * until woken. Without this the worker stays parked forever and is
+	 * reported as a hung task.
+	 */
+	wake_up_process(hfcore.kworker->task);
 	return 0;
 
 err_device:

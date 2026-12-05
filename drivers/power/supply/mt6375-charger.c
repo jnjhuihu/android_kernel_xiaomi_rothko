@@ -26,6 +26,7 @@
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/usb/role.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
@@ -1388,12 +1389,36 @@ static bool is_usb_rdy(struct device *dev)
 
 	node = of_parse_phandle(dev->of_node, "usb", 0);
 	if (node) {
-		ready = !of_property_read_bool(node, "cdp-block");
+		/*
+		 * cdp-block may be written with a value by the board DT, so
+		 * test for presence instead of using of_property_read_bool().
+		 */
+		ready = !of_property_present(node, "cdp-block");
 		of_node_put(node);
 		mt_dbg(dev, "usb ready = %d\n", ready);
 	} else
 		dev_warn(dev, "usb node missing or invalid\n");
 	return ready;
+}
+
+static bool mt6375_usb_device_role(struct device *dev)
+{
+	struct device_node *usb;
+	struct usb_role_switch *sw;
+	enum usb_role role;
+
+	usb = of_parse_phandle(dev->of_node, "usb", 0);
+	if (!usb)
+		return false;
+
+	sw = usb_role_switch_find_by_fwnode(of_fwnode_handle(usb));
+	of_node_put(usb);
+	if (IS_ERR_OR_NULL(sw))
+		return false;
+
+	role = usb_role_switch_get_role(sw);
+	usb_role_switch_put(sw);
+	return role == USB_ROLE_DEVICE;
 }
 
 static int mt6375_chg_enable_bc12(struct mt6375_chg_data *ddata, bool en)
@@ -1428,6 +1453,16 @@ static int mt6375_chg_enable_bc12(struct mt6375_chg_data *ddata, bool en)
 			dev_notice(ddata->dev, "%s: CDP timeout\n", __func__);
 		else
 			dev_info(ddata->dev, "%s: CDP free\n", __func__);
+
+		/*
+		 * BC1.2 and the gadget share DP/DM. Taking the switch while
+		 * the gadget is linked drops the host connection, so report
+		 * the refusal to the caller and let it decide. Callers that
+		 * still need a classification must stop re-enabling BC1.2
+		 * instead of retrying forever.
+		 */
+		if (mt6375_usb_device_role(ddata->dev))
+			return -EBUSY;
 	}
 #ifdef OPLUS_FEATURE_CHG_BASIC
 /* oplus add for dp after bc12 */
@@ -1446,6 +1481,34 @@ static int mt6375_chg_enable_bc12(struct mt6375_chg_data *ddata, bool en)
 #ifdef OPLUS_FEATURE_CHG_BASIC
 #define MT6375_BC12_RETRY_CNT	3
 #endif
+
+/*
+ * Once the gadget owns DP/DM, BC1.2 cannot run again without dropping the
+ * host link, and mt6375_chg_enable_bc12() refuses to do so. Keep reporting
+ * the data port instead of leaving the charger type unknown.
+ */
+static bool mt6375_chg_keep_usb_data(struct mt6375_chg_data *ddata, int idx,
+				     u32 port)
+{
+	bool cdp;
+
+	if (!mt6375_usb_device_role(ddata->dev))
+		return false;
+
+	cdp = port == PORT_STAT_CDP ||
+	      (port != PORT_STAT_SDP &&
+	       ddata->psy_usb_type[idx] == POWER_SUPPLY_USB_TYPE_CDP);
+	ddata->psy_desc.type = cdp ? POWER_SUPPLY_TYPE_USB_CDP : POWER_SUPPLY_TYPE_USB;
+	ddata->psy_type[idx] = ddata->psy_desc.type;
+	ddata->psy_usb_type[idx] = cdp ? POWER_SUPPLY_USB_TYPE_CDP :
+					 POWER_SUPPLY_USB_TYPE_SDP;
+#ifdef OPLUS_FEATURE_CHG_BASIC
+	ddata->bc12_retry = 0;
+#endif
+	dev_info(ddata->dev, "keep USB data port as %s\n", cdp ? "CDP" : "SDP");
+	return true;
+}
+
 static void mt6375_chg_bc12_work_func(struct work_struct *work)
 {
 	struct mt6375_chg_data *ddata = container_of(work,
@@ -1516,6 +1579,15 @@ static void mt6375_chg_bc12_work_func(struct work_struct *work)
 		fallthrough;
 	case ATTACH_TYPE_PWR_RDY:
 		if (!ddata->bc12_dn[active_idx]) {
+			if (mt6375_chg_keep_usb_data(ddata, active_idx, PORT_STAT_NOINFO)) {
+				rpt_psy = false;
+				power_supply_changed(ddata->psy);
+#ifdef OPLUS_FEATURE_CHG_BASIC
+				if (tcpc)
+					tcpci_notify_bc12_complete_state(tcpc, true);
+#endif
+				goto out;
+			}
 			bc12_en = true;
 			rpt_psy = false;
 #ifdef OPLUS_FEATURE_CHG_BASIC
@@ -1670,6 +1742,13 @@ static void mt6375_chg_bc12_work_func(struct work_struct *work)
 /* oplus add for qc bc1.2 retry */
 	if (oplus_ddata->oplus_hvdcp_detect == true)
 		ddata->bc12_retry = 0;
+	/*
+	 * A retry needs BC1.2 to take DP/DM again, which is refused while the
+	 * gadget is connected. Report the detected data port and finish.
+	 */
+	if (ddata->bc12_retry && (val == PORT_STAT_SDP || val == PORT_STAT_CDP) &&
+	    mt6375_chg_keep_usb_data(ddata, active_idx, val))
+		bc12_en = false;
 	if (ddata->bc12_retry && ddata->bc12_retry < MT6375_BC12_RETRY_CNT) {
 		dev_info(ddata->dev, "bc12_retry = %d\n", ddata->bc12_retry);
 		bc12_en = true;
@@ -1699,13 +1778,25 @@ out:
 			printk("%s: fail to write dpdm_ctrl\n", __func__);
 	}
 #endif
-	mutex_unlock(&ddata->attach_lock);
-
+	/*
+	 * attach_lock also covers the psy fields written below, because
+	 * mt6375_chg_get_property() reads them under the same lock.
+	 */
 	if (bc12_ctrl) {
 		mt6375_chg_check_dpdm_ov(ddata, attach);
-		if (mt6375_chg_enable_bc12(ddata, bc12_en) < 0)
+		if (mt6375_chg_enable_bc12(ddata, bc12_en) < 0) {
 			dev_notice(ddata->dev, "failed to set bc12 = %d\n",
 					       bc12_en);
+			/*
+			 * BC1.2 was refused because the gadget owns DP/DM.
+			 * Leaving psy_usb_type at UNKNOWN makes Android treat
+			 * the link as charge-only, so publish the data port
+			 * that the running gadget already represents.
+			 */
+			if (bc12_en && mt6375_chg_keep_usb_data(ddata,
+							       active_idx, val))
+				rpt_psy = true;
+		}
 	}
 #ifdef CONFIG_OPLUS_HVDCP_SUPPORT
 	if (rpt_psy && oplus_ddata->oplus_hvdcp_detect == false)
@@ -1714,6 +1805,7 @@ out:
 	if (rpt_psy)
 		power_supply_changed(ddata->psy);
 #endif
+	mutex_unlock(&ddata->attach_lock);
 
 #ifdef OPLUS_FEATURE_CHG_BASIC
 /* oplus add for pd become usb port */

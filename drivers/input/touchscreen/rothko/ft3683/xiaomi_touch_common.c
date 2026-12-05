@@ -48,6 +48,9 @@ static ssize_t palm_sensor_show(struct device *dev,
 	u8 palm;
 	int ret;
 
+	if (!backend || !backend->ops || !backend->ops->read_palm)
+		return -EOPNOTSUPP;
+
 	ret = backend->ops->read_palm(backend->data, &palm);
 	return ret ? ret : sysfs_emit(buf, "%u\n", palm);
 }
@@ -59,6 +62,9 @@ static ssize_t palm_sensor_store(struct device *dev,
 	struct xiaomi_touch_backend *backend = dev_get_drvdata(dev);
 	bool enable;
 	int ret;
+
+	if (!backend || !backend->ops || !backend->ops->write_palm)
+		return -EOPNOTSUPP;
 
 	ret = kstrtobool(buf, &enable);
 	if (ret)
@@ -88,6 +94,8 @@ static umode_t xiaomi_touch_attr_is_visible(struct kobject *kobj,
 {
 	struct xiaomi_touch_backend *backend = dev_get_drvdata(kobj_to_dev(kobj));
 
+	if (!backend || !backend->ops)
+		return 0;
 	if (attr == &dev_attr_palm_sensor.attr && !backend->ops->write_palm)
 		return 0444;
 	if (attr == &dev_attr_fod_press_status.attr && !backend->ops->reports_fod)

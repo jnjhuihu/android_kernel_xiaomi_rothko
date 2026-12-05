@@ -715,4 +715,13 @@ config ROTHKO_HWID
 	  Publish the product name and country variant supplied by the stock
 	  bootloader for the N12 display stack.
 
+config OPLUS_HANS_GENL
+	bool "Minimal oplus_hans generic netlink family"
+	depends on NET
+	help
+	  Register the "oplus_hans" generic netlink family so the ColorOS
+	  hans service can resolve it. The stock OPlus driver is not part of
+	  the published kernel trees; this stub keeps the client from
+	  exiting and being respawned in a loop. It does not freeze tasks.
+
 endmenu

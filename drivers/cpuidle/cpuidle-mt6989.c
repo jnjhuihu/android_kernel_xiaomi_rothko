@@ -86,6 +86,19 @@ static long mt6989_lpm_spm_dram_state(void)
 			      MT6989_SPM_DRAM_CONSTRAINT, -1);
 }
 
+/*
+ * System suspend may only enter s2idle once the firmware advertises a valid
+ * SPM DRAM constraint (BIT(1)). Otherwise the power-down sequence is left
+ * half-done and the board loses power instead of resuming.
+ */
+bool mt6989_lpm_s2idle_allowed(void)
+{
+	long state = mt6989_lpm_spm_dram_state();
+
+	return state >= 0 && (state & MT6989_SPM_VALID_FW);
+}
+EXPORT_SYMBOL_GPL(mt6989_lpm_s2idle_allowed);
+
 void mt6989_lpm_suspend_source(unsigned int cpu, bool enter)
 {
 	if (!mt6989_lpm_ready)

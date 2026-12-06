@@ -1,0 +1,198 @@
+diff --git a/MAINTAINERS b/MAINTAINERS
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -16319,6 +16319,7 @@
+ T:	git git://git.kernel.org/pub/scm/linux/kernel/git/akpm/mm
+ F:	include/linux/gfp.h
+ F:	include/linux/gfp_types.h
++F:	include/linux/memcomp.h
+ F:	include/linux/highmem.h
+ F:	include/linux/memory.h
+ F:	include/linux/mm.h
+diff --git a/fs/proc/task_mmu.c b/fs/proc/task_mmu.c
+--- a/fs/proc/task_mmu.c
++++ b/fs/proc/task_mmu.c
+@@ -17,6 +17,7 @@
+ #include <linux/swap.h>
+ #include <linux/sched/mm.h>
+ #include <linux/swapops.h>
++#include <linux/memcomp.h>
+ #include <linux/mmu_notifier.h>
+ #include <linux/page_idle.h>
+ #include <linux/shmem_fs.h>
+@@ -1113,7 +1114,26 @@
+ 	} else if (is_swap_pte(ptent)) {
+ 		swp_entry_t swpent = pte_to_swp_entry(ptent);
+ 
++#ifdef CONFIG_MEMCOMP
++		if (is_memcomp_entry(swpent)) {
++			int mapcount;
++
++			if (memcomp_entry_stat(swp_offset(swpent),
++					       NULL, &mapcount)) {
++				mss->swap += PAGE_SIZE;
++				if (mapcount >= 2) {
++					u64 pss_delta = (u64)PAGE_SIZE << PSS_SHIFT;
++
++					do_div(pss_delta, mapcount);
++					mss->swap_pss += pss_delta;
++				} else {
++					mss->swap_pss += (u64)PAGE_SIZE << PSS_SHIFT;
++				}
++			}
++		} else if (!non_swap_entry(swpent)) {
++#else
+ 		if (!non_swap_entry(swpent)) {
++#endif
+ 			int mapcount;
+ 
+ 			mss->swap += PAGE_SIZE;
+diff --git a/include/linux/memcomp.h b/include/linux/memcomp.h
+new file mode 100644
+--- /dev/null
++++ b/include/linux/memcomp.h
+@@ -0,0 +1,481 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_MEMCOMP_H
++#define _LINUX_MEMCOMP_H
++
++#include <linux/errno.h>
++#include <linux/mm_types.h>
++#include <linux/stddef.h>
++#include <linux/types.h>
++
++struct folio;
++struct mem_cgroup;
++struct mc16_slot;
++struct mc16_cluster;
++struct memcomp_async;
++struct memcomp_reclaim_ctx;
++struct vm_fault;
++
++/*
++ * Caller-owned lookup guard.  Initialize to zero and test only @slot for a
++ * held guard; storage fields are opaque to callers.  Release consumes and
++ * clears the whole guard, including when the underlying put is not final.
++ */
++struct memcomp_ref {
++	struct mc16_slot *slot;
++	struct mc16_cluster *cluster;
++	u32 token;
++};
++
++/* The most pages one asynchronous compression batch takes. */
++#define MEMCOMP_ASYNC_PAGES 32
++
++enum memcomp_reclaim_source {
++	MEMCOMP_RECLAIM_DIRECT,
++	MEMCOMP_RECLAIM_KSWAPD,
++	MEMCOMP_RECLAIM_SOURCE_NR,
++};
++
++enum memcomp_anon_fail_event {
++	MEMCOMP_ANON_UNMAP_FAIL,
++	MEMCOMP_ANON_FINISH_FAIL,
++	/* Not tried, for having not compressed before. */
++	MEMCOMP_ANON_INCOMPRESSIBLE_SKIP,
++};
++
++#ifdef CONFIG_MEMCOMP
++
++bool memcomp_available(void);
++/* Process context only, with no PTL or XArray lock held. */
++bool memcomp_mincore(unsigned long token);
++bool memcomp_release_folio_reclaim(struct folio *folio,
++				   struct mem_cgroup *target_memcg);
++void memcomp_publish_cache_eviction(struct folio *folio, struct memcomp_ref *ref);
++int memcomp_charge_folio(struct memcomp_ref *ref, struct folio *folio,
++			 struct mm_struct *mm, gfp_t gfp);
++#ifdef CONFIG_MEMCOMP_DEBUG_STATS
++void memcomp_count_initial_compress(void);
++void memcomp_count_normal_swap_fallback(void);
++#else
++static inline void memcomp_count_initial_compress(void)
++{
++}
++
++static inline void memcomp_count_normal_swap_fallback(void)
++{
++}
++#endif
++void memcomp_reclaim_writeback_begin(int nid, int reclaim_idx);
++void memcomp_reclaim_writeback_end(int nid);
++#ifdef CONFIG_MEMCOMP_DEBUG_STATS
++void memcomp_count_anon_fail(enum memcomp_anon_fail_event event,
++			     unsigned int nr_pages);
++void memcomp_count_split_refused(struct folio *folio);
++#else
++
++static inline void
++memcomp_count_anon_fail(enum memcomp_anon_fail_event event,
++			unsigned int nr_pages)
++{
++}
++
++static inline void memcomp_count_split_refused(struct folio *folio)
++{
++}
++#endif
++/*
++ * Reject fresh foreground reservations early when no context can currently
++ * be admitted.  A true result is advisory; acquisition can still race.
++ */
++bool memcomp_reclaim_ctx_precheck(unsigned int nr_pages,
++				  enum memcomp_reclaim_source source);
++/* Acquire after reserving tokens and release before rollback or finish. */
++struct memcomp_reclaim_ctx *
++memcomp_reclaim_ctx_get(unsigned int nr_pages,
++			enum memcomp_reclaim_source source);
++void memcomp_reclaim_ctx_put(struct memcomp_reclaim_ctx *ctx);
++/* Read-only reservation preflight; allocation can still fail afterwards. */
++bool memcomp_reserve_eligible(struct folio *folio);
++/* Reserve tokens for an eligible folio before unmapping it. */
++bool memcomp_reserve(struct folio *folio);
++/* A non-NULL *@ctxp lease is consumed and cleared on every return. */
++bool memcomp_store_after_unmap(struct folio *folio,
++			       struct memcomp_reclaim_ctx **ctxp);
++/*
++ * A batch to compress a run of folios asynchronously with, or NULL when the
++ * compressor cannot or none is free.  Submit each folio once it is unmapped,
++ * wait once, store each with memcomp_store_after_unmap_async(), and put
++ * the batch back.  All batches serve foreground reclaim; a spare batch is
++ * available only while another batch would remain free.
++ */
++struct memcomp_async *memcomp_async_get(void);
++struct memcomp_async *memcomp_async_get_spare(void);
++bool memcomp_async_submit(struct memcomp_async *async,
++			  struct folio *folio);
++void memcomp_async_wait(struct memcomp_async *async);
++bool memcomp_async_complete(struct memcomp_async *async);
++bool memcomp_store_after_unmap_async(struct folio *folio,
++				     struct memcomp_reclaim_ctx **ctxp,
++					 struct memcomp_async *async);
++void memcomp_async_put(struct memcomp_async *async);
++void memcomp_rollback_folio(struct folio *folio);
++bool memcomp_folio_dirty(struct folio *folio);
++bool memcomp_folio_incompressible(struct folio *folio);
++/* Return fault flags (or zero to retry), never negative errno. */
++vm_fault_t memcomp_load(struct vm_fault *vmf, bool *locked);
++/* Return 1 if resident, 0 if movable/absent, or -EAGAIN if busy. */
++int memcomp_entry_resident(unsigned long token);
++/*
++ * Return 1 if resident, 0 if movable/absent, or -EAGAIN if busy.
++ * A successful lookup holds a guard even for a nonresident token; absent
++ * and busy lookups clear it.  The caller must put any held guard.
++ */
++int memcomp_entry_resident_get(unsigned long token, struct memcomp_ref *ref);
++void memcomp_entry_resident_put(struct memcomp_ref *ref);
++/* Consumes and clears the held guard on every return. */
++int memcomp_restore_resident(struct vm_fault *vmf, struct memcomp_ref *ref);
++void memcomp_invalidate(unsigned long token);
++void memcomp_invalidate_cache(unsigned long token);
++/* Called only by the winning zero-cache XA replacement while locked. */
++void memcomp_publish_cache_zero(void);
++void memcomp_invalidate_nr(unsigned long token, unsigned int nr_pages);
++void memcomp_invalidate_folio(struct folio *folio);
++bool memcomp_release_folio(struct folio *folio);
++int memcomp_migrate_folio(struct folio *dst, struct folio *src);
++void memcomp_migrate_folio_rollback(struct folio *dst, struct fo
